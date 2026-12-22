@@ -45,7 +45,7 @@
         <ol class="mb-0">
             <li>Answer all questions.</li>
             <li>Write your answers in the answer booklet provided.</li>
-            <li>All questions carry equal marks unless otherwise stated.</li>
+            <li>The marks for each question are shown in brackets.</li>
             <li>Draw neat diagrams wherever necessary.</li>
             <li>Assume suitable data if necessary.</li>
             <li>Total time: {{ (duration_minutes // 60) }} hours | Total marks: {{ total_marks }}</li>
@@ -63,10 +63,10 @@
             </div>
             {% endif %}
             <div class="question-text mb-2">
-                <strong>Q{{ loop.index }}.</strong> {{ question.question_text|safe }}
+                <strong>Q{{ loop.index }}.</strong> <span style="white-space: pre-line">{{ question.question_text }}</span>
             </div>
             {% if question.marks %}
-            <div class="text-end fw-bold">[{{ question.marks }} marks]</div>
+            <div class="text-end fw-bold">[{{ question.marks }} mark{{ 's' if question.marks != 1 }}]</div>
             {% endif %}
             <hr class="my-3">
         </div>

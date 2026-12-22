@@ -93,7 +93,10 @@
                                 <i class="fas fa-upload"></i>
                             </div>
                             <div class="flex-grow-1">
-                                <h6 class="mb-1 fw-semibold">File Upload</h6>
+                                <div class="d-flex justify-content-between align-items-center mb-1">
+                                    <h6 class="mb-0 fw-semibold">File Upload</h6>
+                                    <span class="badge bg-success text-white ms-2" id="uploadBadge">COMPLETED</span>
+                                </div>
                                 <p class="status-message mb-0">File received and ready for processing</p>
                             </div>
                             <div class="ms-3">
@@ -417,240 +420,138 @@
         console.log('Status update received:', data);
         
         // Update progress bar
-        const progress = data.progress || 0;
-        document.getElementById('extractionProgress').style.width = `${progress}%`;
-        document.getElementById('progressPercent').textContent = `${progress}%`;
+        const progressVal = data.progress !== undefined ? data.progress : (data.extraction_progress || 0);
+        const progressBar = document.getElementById('extractionProgress');
+        const progressPercent = document.getElementById('progressPercent');
+        
+        if (progressBar) progressBar.style.width = `${progressVal}%`;
+        if (progressPercent) progressPercent.textContent = `${Math.round(progressVal)}%`;
         
         // Update status text
-        document.getElementById('statusText').textContent = data.message || 'Processing your document...';
+        const statusText = document.getElementById('statusText');
+        if (statusText) statusText.textContent = data.message || 'Processing your document...';
         
         // Update status cards based on extraction status
-        const status = data.status || 'pending';
+        const status = data.status || data.extraction_status || 'pending';
         
-        // Update Upload status card
-        const uploadCard = document.getElementById('uploadStatus');
-        if (uploadCard) {
-            uploadCard.className = `p-3 border-bottom status-card ${['completed', 'failed', 'processing', 'extracting', 'saving'].includes(status) ? 'completed' : ''}`;
-            const uploadStatusText = uploadCard.querySelector('p');
-            if (uploadStatusText) {
-                uploadStatusText.textContent = 'File received and ready for processing';
-            }
-        }
-        
-        // Update Page Analysis status card
-        const pageAnalysisCard = document.getElementById('pageAnalysisStatus');
-        if (pageAnalysisCard) {
-            const isActive = ['processing', 'extracting', 'saving', 'completed'].includes(status);
-            pageAnalysisCard.className = `p-3 border-bottom status-card ${isActive ? 'in-progress' : ''} ${status === 'completed' ? 'completed' : ''}`;
+        // Helper to update individual card badges and state
+        function updateCardState(cardId, badgeId, isActive, isCompleted) {
+            const card = document.getElementById(cardId);
+            const badge = document.getElementById(badgeId);
             
-            const pageAnalysisText = pageAnalysisCard.querySelector('p');
-            if (pageAnalysisText) {
-                pageAnalysisText.textContent = isActive ? 
-                    (status === 'processing' ? 'Analyzing document pages...' : 'Document analysis complete') : 
-                    'Waiting to analyze document';
+            if (card) {
+                card.classList.remove('in-progress', 'completed', 'failed');
+                if (isCompleted) card.classList.add('completed');
+                else if (isActive) card.classList.add('in-progress');
             }
             
-            // Update page progress if available
-            if (data.total_pages !== undefined && data.processed_pages !== undefined) {
-                const progressContainer = pageAnalysisCard.querySelector('#pageAnalysisProgress');
-                if (progressContainer) progressContainer.style.display = 'block';
-                
-                const pagesProcessed = pageAnalysisCard.querySelector('#pagesProcessed');
-                if (pagesProcessed) pagesProcessed.textContent = data.processed_pages;
-                
-                const totalPages = pageAnalysisCard.querySelector('#totalPages');
-                if (totalPages) totalPages.textContent = data.total_pages;
-                
-                const pageProgressBar = pageAnalysisCard.querySelector('#pageProgressBar');
-                if (pageProgressBar && data.total_pages > 0) {
-                    const pageProgress = Math.round((data.processed_pages / data.total_pages) * 100);
-                    pageProgressBar.style.width = `${pageProgress}%`;
-                    
-                    const pageProgressPercent = pageAnalysisCard.querySelector('#pageProgressPercent');
-                    if (pageProgressPercent) pageProgressPercent.textContent = `${pageProgress}%`;
+            if (badge) {
+                badge.classList.remove('bg-light', 'text-dark', 'bg-primary', 'bg-success', 'bg-danger');
+                if (isCompleted) {
+                    badge.textContent = 'COMPLETED';
+                    badge.classList.add('bg-success', 'text-white');
+                } else if (isActive) {
+                    badge.textContent = 'IN PROGRESS';
+                    badge.classList.add('bg-primary', 'text-white');
+                } else {
+                    badge.textContent = 'PENDING';
+                    badge.classList.add('bg-light', 'text-dark');
                 }
             }
         }
+
+        // 1. Upload - always completed if we are on this page
+        updateCardState('uploadStatus', 'uploadBadge', false, true);
         
-        // Update Question Extraction status card
-        const extractionCard = document.getElementById('extractionStatus');
-        if (extractionCard) {
-            const isActive = ['extracting', 'saving', 'completed'].includes(status);
-            extractionCard.className = `p-3 border-bottom status-card ${isActive ? 'in-progress' : ''} ${status === 'completed' ? 'completed' : ''}`;
-            
-            const extractionText = extractionCard.querySelector('p');
-            if (extractionText) {
-                extractionText.textContent = status === 'extracting' ? 'Extracting questions from pages...' :
-                                           status === 'saving' ? 'Saving extracted questions...' :
-                                           status === 'completed' ? 'All questions extracted successfully' :
-                                           'Waiting to extract questions';
-            }
-            
-            // Update questions found count if available
-            if (data.total_questions !== undefined) {
-                const questionsFound = extractionCard.querySelector('#questionsFound');
-                if (questionsFound) questionsFound.textContent = data.total_questions;
-                
-                const progressContainer = extractionCard.querySelector('#extractionProgressContainer');
-                if (progressContainer) progressContainer.style.display = 'block';
-            }
+        // 2. Page Analysis
+        const paActive = status === 'processing';
+        const paComplete = ['extracting', 'saving', 'completed'].includes(status);
+        updateCardState('pageAnalysisStatus', 'pageAnalysisBadge', paActive, paComplete);
+        
+        // Update page counts
+        if (data.total_pages !== undefined) {
+            const totalPagesElem = document.getElementById('totalPages');
+            if (totalPagesElem) totalPagesElem.textContent = data.total_pages;
+            const sidebarPages = document.getElementById('sidebarPages');
+            if (sidebarPages) sidebarPages.textContent = `${data.processed_pages || 0} / ${data.total_pages}`;
         }
-        
-        // Update Saving status card
-        const savingCard = document.getElementById('savingStatus');
-        if (savingCard) {
-            const isActive = status === 'saving' || status === 'completed';
-            savingCard.className = `p-3 status-card ${isActive ? 'in-progress' : ''} ${status === 'completed' ? 'completed' : ''}`;
+        if (data.processed_pages !== undefined) {
+            const procPagesElem = document.getElementById('pagesProcessed');
+            if (procPagesElem) procPagesElem.textContent = data.processed_pages;
             
-            const savingText = savingCard.querySelector('p');
-            if (savingText) {
-                savingText.textContent = status === 'saving' ? 'Saving questions to database...' :
-                                        status === 'completed' ? 'All questions saved successfully' :
-                                        'Waiting to save questions';
+            const paProgress = document.getElementById('pageAnalysisProgress');
+            if (paProgress && (paActive || paComplete)) paProgress.style.display = 'block';
+            
+            const paBar = document.getElementById('pageProgressBar');
+            if (paBar && data.total_pages > 0) {
+                const pct = Math.round((data.processed_pages / data.total_pages) * 100);
+                paBar.style.width = `${pct}%`;
+                const paPctText = document.getElementById('pageProgressPercent');
+                if (paPctText) paPctText.textContent = `${pct}%`;
             }
         }
         
-        // Show completion or error
-        if (data.status === 'completed') {
-            document.getElementById('extractionComplete').style.display = 'block';
-            document.getElementById('questionCount').textContent = data.question_count || 'Several';
-            progress = 100;
-            document.getElementById('extractionProgress').style.width = '100%';
-        } else if (data.status === 'failed') {
-            showError(data.message || 'Failed to extract questions from the document.');
+        // 3. Extraction
+        const extActive = status === 'extracting';
+        const extComplete = ['saving', 'completed'].includes(status);
+        updateCardState('extractionStatus', 'extractionBadge', extActive, extComplete);
+        
+        if (data.total_questions !== undefined || data.question_count !== undefined) {
+            const qCount = data.total_questions !== undefined ? data.total_questions : data.question_count;
+            const qFoundElem = document.getElementById('questionsFound');
+            if (qFoundElem) qFoundElem.textContent = qCount;
+            const sidebarQuestions = document.getElementById('sidebarQuestions');
+            if (sidebarQuestions) sidebarQuestions.textContent = qCount;
+            
+            const extProgress = document.getElementById('extractionProgressContainer');
+            if (extProgress && (extActive || extComplete)) extProgress.style.display = 'block';
         }
         
-        // Update progress based on status
-        updateProgress(data.status);
+        // 4. Saving
+        const savActive = status === 'saving';
+        const savComplete = status === 'completed';
+        updateCardState('savingStatus', 'savingBadge', savActive, savComplete);
+        
+        // Show completion or error cards
+        const completionCard = document.getElementById('completionCard');
+        const errorCard = document.getElementById('errorCard');
+        
+        if (status === 'completed') {
+            if (completionCard) completionCard.style.display = 'block';
+            if (errorCard) errorCard.style.display = 'none';
+            const finalQCount = document.getElementById('questionCount');
+            if (finalQCount) finalQCount.textContent = data.total_questions !== undefined ? data.total_questions : data.question_count;
+            
+            // Stop intervals
+            clearInterval(checkInterval);
+            if (progressInterval) clearInterval(progressInterval);
+            if (elapsedTimeInterval) clearInterval(elapsedTimeInterval);
+        } else if (status === 'failed') {
+            if (errorCard) {
+                errorCard.style.display = 'block';
+                const errMsg = document.getElementById('errorMessage');
+                if (errMsg) errMsg.textContent = data.message || 'Extraction failed.';
+            }
+            if (completionCard) completionCard.style.display = 'none';
+            
+            // Stop intervals
+            clearInterval(checkInterval);
+            if (progressInterval) clearInterval(progressInterval);
+        }
         
         // Refresh Feather icons
         if (window.feather) {
             window.feather.replace();
         }
     }
-    
-    // Update status card UI
-    function updateStatusCard(cardId, title, message, icon, status, processed = null, total = null, questions = null) {
-        const card = document.getElementById(cardId);
-        if (!card) return;
-        
-        // Update card classes
-        card.className = `p-4 status-card ${status}`;
-        
-        // Update icon
-        const iconElement = card.querySelector('.status-icon i');
-        if (iconElement) {
-            iconElement.className = `fas fa-${icon}`;
-        }
-        
-        // Update title and message
-        const titleElement = card.querySelector('h6');
-        if (titleElement) titleElement.textContent = title;
-        
-        const messageElement = card.querySelector('.status-message');
-        if (messageElement) messageElement.textContent = message;
-        
-        // Update status badge
-        const badgeElement = card.querySelector('.badge');
-        if (badgeElement) {
-            const statusText = status === 'in-progress' ? 'IN PROGRESS' : 
-                              status === 'completed' ? 'COMPLETED' : 
-                              status === 'failed' ? 'FAILED' : 'PENDING';
-            
-            badgeElement.textContent = statusText;
-            badgeElement.className = 'badge fw-medium';
-            
-            if (status === 'in-progress') {
-                badgeElement.classList.add('bg-primary-soft', 'text-primary');
-            } else if (status === 'completed') {
-                badgeElement.classList.add('bg-success-soft', 'text-success');
-            } else if (status === 'failed') {
-                badgeElement.classList.add('bg-danger-soft', 'text-danger');
-            } else {
-                badgeElement.classList.add('bg-light', 'text-dark');
-            }
-        }
-        
-        // Update status icons
-        const spinnerIcon = card.querySelector('.fa-spinner');
-        const checkIcon = card.querySelector('.fa-check-circle');
-        const errorIcon = card.querySelector('.fa-exclamation-circle');
-        
-        if (spinnerIcon) spinnerIcon.classList.add('d-none');
-        if (checkIcon) checkIcon.classList.add('d-none');
-        if (errorIcon) errorIcon.classList.add('d-none');
-        
-        if (status === 'in-progress') {
-            if (spinnerIcon) spinnerIcon.classList.remove('d-none');
-        } else if (status === 'completed') {
-            if (checkIcon) checkIcon.classList.remove('d-none');
-        } else if (status === 'failed') {
-            if (errorIcon) errorIcon.classList.remove('d-none');
-        }
-    }
-    
-    /**
-     * Updates the progress bar based on the current status
-     * @param {string} status - The current status of the extraction process
-     */
-    function updateProgress(status) {
-        // Set progress based on status
-        let newProgress = 0;
-        
-        switch(status) {
-            case 'uploaded':
-                newProgress = 10;
-                break;
-            case 'processing':
-                newProgress = 30;
-                break;
-            case 'extracting':
-                newProgress = 60;
-                break;
-            case 'saving':
-                newProgress = 85;
-                break;
-            case 'completed':
-                newProgress = 100;
-                const progressElement = document.getElementById('extractionProgress');
-                if (progressElement) {
-                    progressElement.classList.remove('progress-bar-animated');
-                }
-                break;
-            case 'failed':
-                newProgress = 100;
-                break;
-            default:
-                newProgress = 5;
-        }
-        
-        // Smooth transition to new progress
-        if (newProgress > progress) {
-            progress = newProgress;
-            const progressElement = document.getElementById('extractionProgress');
-            if (progressElement) {
-                progressElement.style.width = `${progress}%`;
-                const percentElement = document.getElementById('progressPercent');
-                if (percentElement) percentElement.textContent = `${Math.round(progress)}%`;
-            }
-        }
-    }
-    
+
     function showError(message) {
-        const errorDiv = document.getElementById('extractionError');
-        document.getElementById('errorMessage').textContent = message;
-        errorDiv.style.display = 'block';
-        
-        // Add retry button
-        if (!document.getElementById('retryButton')) {
-            const retryButton = document.createElement('button');
-            retryButton.id = 'retryButton';
-            retryButton.className = 'btn btn-sm btn-outline-danger ms-2';
-            retryButton.innerHTML = '<i data-feather="refresh-cw" class="me-1"></i>Retry';
-            retryButton.onclick = () => window.location.reload();
-            errorDiv.appendChild(retryButton);
-        }
+        const errorCard = document.getElementById('errorCard');
+        const errorMessage = document.getElementById('errorMessage');
+        if (errorCard) errorCard.style.display = 'block';
+        if (errorMessage) errorMessage.textContent = message;
     }
+
     
 
     

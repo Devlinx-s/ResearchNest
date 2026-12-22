@@ -70,4 +70,12 @@
     </div>
     {% endif %}
 </div>
+{% if request.args.get('new') %}
+<script>
+// Start downloading the paper that was just generated
+document.addEventListener('DOMContentLoaded', function () {
+    window.location.href = "{{ url_for('download_generated_paper', id=request.args.get('new')|int) }}";
+});
+</script>
+{% endif %}
 {% endblock %}

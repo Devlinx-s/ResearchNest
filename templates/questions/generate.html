@@ -181,6 +181,16 @@ document.addEventListener('DOMContentLoaded', function() {
         updateTopics(selectedUnits);
     });
 
+    // Any change to the settings means the previewed question set no longer applies
+    const questionIdsInput = document.getElementById('question_ids');
+    document.getElementById('generatePaperForm').addEventListener('change', function (e) {
+        if (e.target !== questionIdsInput) questionIdsInput.value = '';
+    });
+    // Load units/topics if the page was re-rendered with a subject already chosen
+    if (subjectSelect.value && subjectSelect.value !== '0' && unitSelect.options.length === 0) {
+        updateUnits(subjectSelect.value);
+    }
+
     // Validate percentage totals
     const percentageInputs = ['{{ form.easy_percentage.id }}', '{{ form.medium_percentage.id }}', '{{ form.hard_percentage.id }}'];
     percentageInputs.forEach(id => {
@@ -188,7 +198,7 @@ document.addEventListener('DOMContentLoaded', function() {
     });
 
     function updateUnits(subjectId) {
-        if (!subjectId) {
+        if (!subjectId || subjectId === '0') {
             unitSelect.innerHTML = '<option value="">Select units</option>';
             return;
         }
@@ -197,6 +207,9 @@ document.addEventListener('DOMContentLoaded', function() {
             .then(response => response.json())
             .then(data => {
                 unitSelect.innerHTML = '';
+                if (!data.length) {
+                    unitSelect.innerHTML = '<option value="" disabled>No units defined for this subject — all its questions will be used</option>';
+                }
                 data.forEach(unit => {
                     const option = document.createElement('option');
                     option.value = unit.id;
@@ -212,22 +225,27 @@ document.addEventListener('DOMContentLoaded', function() {
 
     function updateTopics(unitIds) {
         if (!unitIds || unitIds.length === 0) {
-            topicSelect.innerHTML = '<option value="">Select topics</option>';
+            topicSelect.innerHTML = '';
             return;
         }
-
-        // For simplicity, fetch topics for the first selected unit
-        const unitId = unitIds[0];
-        
-        fetch(`/api/topics/${unitId}`)
-            .then(response => response.json())
-            .then(data => {
+        const keep = new Set(Array.from(topicSelect.selectedOptions).map(o => o.value));
+        // Topics of every selected unit, grouped by unit
+        Promise.all(unitIds.map(id => fetch(`/api/topics/${id}`).then(r => r.json())))
+            .then(lists => {
                 topicSelect.innerHTML = '';
-                data.forEach(topic => {
-                    const option = document.createElement('option');
-                    option.value = topic.id;
-                    option.textContent = topic.name;
-                    topicSelect.appendChild(option);
+                lists.forEach((topics, i) => {
+                    if (!topics.length) return;
+                    const unitName = unitSelect.querySelector(`option[value="${unitIds[i]}"]`)?.textContent || 'Unit';
+                    const group = document.createElement('optgroup');
+                    group.label = unitName;
+                    topics.forEach(topic => {
+                        const option = document.createElement('option');
+                        option.value = topic.id;
+                        option.textContent = topic.name;
+                        option.selected = keep.has(String(topic.id));
+                        group.appendChild(option);
+                    });
+                    topicSelect.appendChild(group);
                 });
             })
             .catch(error => {
@@ -262,7 +280,8 @@ document.addEventListener('DOMContentLoaded', function() {
     document.getElementById('generateFromPreview').addEventListener('click', function() {
         console.log('Generate from preview button clicked');
         previewModal.hide();
-        generatePaperForm.submit();
+        // the WTForms button is named "submit", which shadows form.submit()
+        HTMLFormElement.prototype.submit.call(generatePaperForm);  // sends the previewed question_ids too
     });
 
     // Preview functionality
@@ -273,7 +292,7 @@ document.addEventListener('DOMContentLoaded', function() {
     const previewSpinner = document.getElementById('previewSpinner');
     const previewError = document.getElementById('previewError');
 
-    console.log('Preview button click handler attached');
+    document.getElementById('reshuffleBtn').addEventListener('click', () => previewBtn.click());
     
     previewBtn.addEventListener('click', async function() {
         console.log('Preview button clicked');
@@ -287,13 +306,15 @@ document.addEventListener('DOMContentLoaded', function() {
 
         // Show loading state
         previewContent.innerHTML = '';
-        previewError.classList.add('d-none');
+        previewError.className = 'alert alert-danger d-none';
         previewSpinner.classList.remove('d-none');
         previewModal.show();
         console.log('Showing preview modal with loading state');
 
         try {
+            questionIdsInput.value = '';
             const formData = new FormData(generatePaperForm);
+            formData.set('question_ids', '');
             formData.append('preview', 'true');
             console.log('FormData created');
             
@@ -302,8 +323,6 @@ document.addEventListener('DOMContentLoaded', function() {
             if (!csrfInput) {
                 throw new Error('CSRF token not found in form');
             }
-            const csrfToken = csrfInput.value;
-            formData.append('csrf_token', csrfToken);
             console.log('CSRF token added');
 
             const url = '{{ url_for("generate_question_paper") }}';
@@ -328,17 +347,25 @@ document.addEventListener('DOMContentLoaded', function() {
                 
                 if (!response.ok) {
                     console.error('Response error:', data);
-                    const errorMessage = data.error || data.message || response.statusText;
-                    throw new Error(`Server error (${response.status}): ${errorMessage}`);
+                    throw new Error(data.error || data.message || response.statusText);
                 }
                 
                 if (data.error) {
                     throw new Error(data.error);
                 }
 
-                // Display the preview
-                console.log('Displaying preview');
+                // Display the preview and remember exactly which questions it used
                 previewContent.innerHTML = data.preview_html;
+                questionIdsInput.value = (data.question_ids || []).join(',');
+                if (data.warnings && data.warnings.length) {
+                    previewError.className = 'alert alert-warning';
+                    previewError.innerHTML = '';
+                    data.warnings.forEach(w => {
+                        const div = document.createElement('div');
+                        div.textContent = w;
+                        previewError.appendChild(div);
+                    });
+                }
             } catch (e) {
                 console.error('Error processing response:', e);
                 if (!data) {
@@ -349,8 +376,8 @@ document.addEventListener('DOMContentLoaded', function() {
             }
         } catch (error) {
             console.error('Preview error:', error);
-            previewError.textContent = 'Error generating preview: ' + error.message;
-            previewError.classList.remove('d-none');
+            previewError.className = 'alert alert-danger';
+            previewError.textContent = error.message;
         } finally {
             previewSpinner.classList.add('d-none');
         }
@@ -380,6 +407,9 @@ document.addEventListener('DOMContentLoaded', function() {
             </div>
             <div class="modal-footer">
                 <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Close</button>
+                <button type="button" class="btn btn-outline-primary" id="reshuffleBtn">
+                    <i data-feather="shuffle" class="me-1"></i> Pick a different set
+                </button>
                 <button type="button" class="btn btn-primary" id="generateFromPreview">
                     <i data-feather="file-text" class="me-1"></i> Generate Paper
                 </button>
@@ -443,11 +473,5 @@ document.addEventListener('DOMContentLoaded', function() {
     }
 </style>
 
-<script>
-    // Handle generate from preview button
-    document.getElementById('generateFromPreview').addEventListener('click', function() {
-        previewModal.hide();
-        generatePaperForm.submit();
-    });
-</script>
+
 {% endblock %}

@@ -1,1236 +1,962 @@
-import os
-import re
+"""
+Question bank pipeline.
+
+  PDFQuestionExtractor  – turns an exam-paper PDF into structured questions
+                          (top-level numbers, (a)/(b) parts, (i)/(ii) sub-parts,
+                          marks in [n] / (n marks), page-spanning questions).
+  QuestionCategoriser   – assigns each question to a Unit/Topic of its subject.
+  QuestionSelector      – picks questions that add up to the requested marks,
+                          respecting the difficulty split and unit spread.
+  QuestionExtractor     – façade used by routes.py (process, re-categorise,
+                          select, generate PDF).
+"""
 import json
-import fitz  # PyMuPDF
-import cv2
-import numpy as np
-from PIL import Image
+import os
+import random
+import re
+from dataclasses import dataclass, field
 from datetime import datetime
-from typing import List, Dict, Any, Optional
-from dataclasses import dataclass
+from typing import Dict, List, Optional, Tuple
+
+import fitz  # PyMuPDF
+from nltk.stem import PorterStemmer
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.metrics.pairwise import cosine_similarity
-import nltk
-from nltk.corpus import stopwords
-from nltk.tokenize import word_tokenize, sent_tokenize
-from app import app, db
-from models import Question, QuestionDocument, Unit, Topic, Subject
 
-# Set up NLTK data path
-import nltk
-import shutil
-
-# Define NLTK data paths
-nltk_data_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'nltk_data')
-os.makedirs(nltk_data_path, exist_ok=True)
-
-# Add our custom path to the beginning of the NLTK data path
-nltk.data.path.insert(0, nltk_data_path)
-
-# Function to manually load NLTK data
-def load_nltk_data():
-    # Check if we have the required data files
-    punkt_path = os.path.join(nltk_data_path, 'tokenizers', 'punkt')
-    stopwords_path = os.path.join(nltk_data_path, 'corpora', 'stopwords')
-    tagger_path = os.path.join(nltk_data_path, 'taggers', 'averaged_perceptron_tagger')
-    
-    # Check and load punkt
-    if os.path.exists(punkt_path):
-        print(f"Found punkt data at {punkt_path}")
-    else:
-        print("Downloading punkt data...")
-        nltk.download('punkt', download_dir=nltk_data_path, quiet=False)
-    
-    # Check and load stopwords
-    if os.path.exists(stopwords_path):
-        print(f"Found stopwords data at {stopwords_path}")
-    else:
-        print("Downloading stopwords data...")
-        nltk.download('stopwords', download_dir=nltk_data_path, quiet=False)
-    
-    # Check and load averaged_perceptron_tagger
-    if os.path.exists(os.path.join(tagger_path, 'averaged_perceptron_tagger.pickle')):
-        print(f"Found averaged_perceptron_tagger data at {tagger_path}")
-    else:
-        print("Downloading averaged_perceptron_tagger data...")
-        nltk.download('averaged_perceptron_tagger', download_dir=nltk_data_path, quiet=False)
-
-# Load required NLTK data
-print("Loading NLTK data...")
 try:
-    load_nltk_data()
-    print("NLTK data loaded successfully")
-except Exception as e:
-    print(f"Error loading NLTK data: {str(e)}")
-    raise
+    import nltk
+    _nltk_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'nltk_data')
+    if _nltk_dir not in nltk.data.path:
+        nltk.data.path.insert(0, _nltk_dir)
+    from nltk.corpus import stopwords as _sw
+    _STOPWORDS = set(_sw.words('english'))
+except Exception:  # corpus missing / offline — fall back to a small list
+    _STOPWORDS = set("""a an the and or but if of to in on at by for with from as is are was were be
+        been being this that these those it its into than then there their them they you your
+        which what when where who whom how why can could should would will may might must do does
+        did done have has had not no yes so such each any all both other some more most""".split())
 
+# Exam boiler-plate words that carry no subject meaning
+_EXAM_WORDS = set("""question questions answer answers mark marks give state describe explain
+    write show complete identify example examples following table using use used one two three
+    four five six brief briefly short note notes discuss define list name suitable each part
+    marks total figure diagram draw shown below above provided space words box""".split())
+
+_STEMMER = PorterStemmer()
+
+
+# ===========================================================================
+# Data
+# ===========================================================================
 @dataclass
 class ExtractedQuestion:
-    """Data class to hold extracted question information."""
-    question_number: str
-    question_text: str
+    question_number: str          # e.g. "2(b)(ii)"
+    question_text: str            # self-contained: parent stem + part text
     page_number: int
-    section: str
-    question_type: str
-    marks: int = 1
+    section: str = ''
+    question_type: str = 'Short Answer'
+    marks: int = 0                # 0 = not printed on the paper (estimated later)
+    marks_estimated: bool = False
     has_formula: bool = False
     has_diagram: bool = False
-    metadata: Optional[Dict[str, Any]] = None
+    has_table: bool = False
+
+
+@dataclass
+class _Node:
+    label: str                    # "2", "b", "ii"
+    level: int                    # 0 = question, 1 = part, 2 = sub-part
+    page: int
+    lines: List[str] = field(default_factory=list)
+    children: List['_Node'] = field(default_factory=list)
+    marks: Optional[int] = None
+    context: str = ''             # ancestor stems, captured when node starts
+    closed: bool = False          # a marks token has been seen for this node
+
+
+# ===========================================================================
+# Extraction
+# ===========================================================================
+_ROMAN = ['i', 'ii', 'iii', 'iv', 'v', 'vi', 'vii', 'viii', 'ix', 'x']
+
+_DOTS = re.compile(r'(?:[.…_]\s?){4,}')
+_MARKS = re.compile(
+    r'\[\s*(\d{1,2})\s*(?:marks?)?\s*\]'                 # [3]  [3 marks]
+    r'|\(\s*(\d{1,2})\s*(?:marks?|m)\s*\)'               # (3 marks)  (3m)
+    r'|\b(\d{1,2})\s*marks\s*$',                         # ... 10 marks
+    re.IGNORECASE)
+_TOP = re.compile(r'^(?:Q(?:uestion|n|\.)?\s*)?(\d{1,2})\*?(?:\s*[.):]\s*|\s+|$)(.*)$', re.IGNORECASE)
+# a real question sentence has lowercase words (barcodes / reference codes don't)
+_SENTENCE = re.compile(r'[A-Za-z]{2,}\W+.*[a-z]{3,}|[a-z]{3,}\W+.*[A-Za-z]{2,}')
+_LETTER = re.compile(r'^\(([a-z])\)\s*(.*)$|^([a-z])[).]\s+(.*)$')
+_ROMAN_RE = re.compile(r'^\((i{1,3}|iv|vi{0,3}|ix|x)\)\s*(.*)$|^(i{1,3}|iv|vi{0,3}|ix|x)[).]\s+(.*)$')
+_SECTION = re.compile(r'^(?:SECTION|PART)\s+([A-Z]|[IVX]+|\d)\b[\s:–-]*(.*)$', re.IGNORECASE)
+
+_BOILERPLATE = [re.compile(p, re.IGNORECASE) for p in [
+    r'^©', r'^turn over$', r'^(please\s+)?do\s+not\s+write', r'^blank\s+page$',
+    r'^\*[\s\w]*\*$', r'^(page\s+)?\d+\s+of\s+\d+$', r'^or$', r'^\[?turn over\]?$',
+    r'^\(?p\.?t\.?o\.?\)?$', r'^continued', r'^this question continues', r'^[^\w(]$',
+]]
+# Lines that mean "no more questions from here on"
+_STOP = [re.compile(p, re.IGNORECASE) for p in [
+    r'^end of (the )?(question paper|questions|examination|paper)',
+    r'^copyright information', r'^additional answer space',
+    r'^if additional (answer )?space is required',
+]]
+
 
 class PDFQuestionExtractor:
-    """Extract questions from PDF documents with improved text and structure analysis."""
-    
+    """Parse an exam paper into leaf questions with their parent context."""
+
     def __init__(self, pdf_path: str):
-        """Initialize with path to PDF file."""
         self.pdf_path = pdf_path
         self.doc = fitz.open(pdf_path)
-        self.current_section = ""
-        self.progress_callback = None
         self.total_pages = len(self.doc)
-    
-    def set_progress_callback(self, callback):
-        """Set a callback function to report progress.
-        
-        The callback should accept the following parameters:
-        - current_page: Current page being processed (0-based)
-        - total_pages: Total number of pages
-        - message: Optional status message
-        """
-        self.progress_callback = callback
-    
-    def _report_progress(self, current_page, message=None):
-        """Report progress using the callback if available."""
-        if self.progress_callback:
-            self.progress_callback(current_page, self.total_pages, message)
-    
-    def extract_questions(self) -> List[ExtractedQuestion]:
-        """Extract all questions from the PDF with progress reporting."""
-        app.logger.info(f"Extracting questions from: {os.path.basename(self.pdf_path)}")
-        questions = []
-        
-        try:
-            self._report_progress(0, "Starting question extraction...")
-            
-            for page_num in range(len(self.doc)):
-                page = self.doc[page_num]
-                
-                # Report progress for this page
-                self._report_progress(
-                    page_num,
-                    f"Extracting questions from page {page_num + 1} of {self.total_pages}..."
-                )
-                
-                # Get page text and update section
-                text = page.get_text()
-                self._update_section(text)
-                
-                # Extract questions from this page
-                page_questions = self._extract_questions_from_page(text, page_num + 1)
-                questions.extend(page_questions)
-                
-                # Log progress
-                if page_num % 5 == 0 or page_num == len(self.doc) - 1:
-                    app.logger.info(
-                        f"Processed page {page_num + 1}/{len(self.doc)} - "
-                        f"Found {len(page_questions)} questions on this page, "
-                        f"Total so far: {len(questions)}"
-                    )
-                
-            # Final progress update
-            self._report_progress(
-                len(self.doc) - 1,
-                f"Completed extraction of {len(questions)} questions from {len(self.doc)} pages"
-            )
-            
-        except Exception as e:
-            error_msg = f"Error extracting questions from page {page_num + 1}: {str(e)}"
-            app.logger.error(error_msg, exc_info=True)
-            self._report_progress(
-                page_num if 'page_num' in locals() else 0,
-                f"Error: {error_msg[:200]}"
-            )
-            raise
-            
-        return questions
-    
-    def _update_section(self, text: str) -> None:
-        """Update current section based on section headers in text."""
-        section_match = re.search(r'Section\s+([A-Z]):\s*([^\n]+)', text)
-        if section_match:
-            self.current_section = section_match.group(2).strip()
-    
-    def _extract_questions_from_page(self, text: str, page_num: int) -> List[ExtractedQuestion]:
-        """
-        Extract questions from a single page's text with improved handling of various formats.
-        
-        Args:
-            text: The text content of the page
-            page_num: The page number
-            
-        Returns:
-            List of ExtractedQuestion objects
-        """
-        questions = []
-        lines = [line.strip() for line in text.split('\n') if line.strip()]
-        
-        i = 0
-        while i < len(lines):
-            line = lines[i]
-            
-            # Check if line starts with a question number/letter
-            question_match = self._match_question_pattern(line)
-            if question_match:
-                question_num = question_match.group(1).strip()
-                question_text = [question_match.group(2).strip() if question_match.group(2) else '']
-                
-                # Initialize variables for tracking question parts
-                in_question = True
-                options_started = False
-                
-                # Collect continuation lines until next question or end
-                i += 1
-                while i < len(lines) and in_question:
-                    next_line = lines[i].strip()
-                    
-                    # Skip empty lines within the same question
-                    if not next_line:
-                        i += 1
-                        continue
-                    
-                    # Check if next line starts a new question
-                    next_question_match = self._match_question_pattern(next_line)
-                    if next_question_match:
-                        in_question = False
-                        continue
-                        
-                    # Check for common question endings
-                    if self._is_question_end(next_line, question_text):
-                        in_question = False
-                        continue
-                        
-                    # Handle options in multiple choice questions
-                    if re.match(r'^([a-zA-Z]|[ivx]+\)|\d+\.)\s+', next_line):
-                        if not options_started and len(question_text) > 0 and len(question_text[-1]) < 50:
-                            # If we have very short question text, this might be part of the question
-                            question_text.append(next_line)
-                        else:
-                            options_started = True
-                            # For now, we'll include options in the question text
-                            question_text.append(next_line)
-                    else:
-                        # Regular question text
-                        question_text.append(next_line)
-                    
-                    i += 1
-                
-                # Clean up question text
-                full_text = ' '.join(question_text).strip()
-                
-                # Skip if question text is too short (likely a false positive)
-                if len(full_text) < 10:
-                    i += 1
-                    continue
-                    
-                # Create the question object
-                question = ExtractedQuestion(
-                    question_number=question_num,
-                    question_text=full_text,
-                    page_number=page_num,
-                    section=self.current_section,
-                    question_type=self._determine_question_type(full_text),
-                    marks=self._extract_marks(full_text),
-                    has_formula=self._contains_formula(full_text),
-                    has_diagram=self._contains_diagram_marker(full_text)
-                )
-                questions.append(question)
-                
-                # If we've identified this as a multiple choice question, try to extract the options
-                if question.question_type == "Multiple Choice":
-                    self._extract_multiple_choice_options(question, question_text)
-            else:
-                i += 1
-                
-        return questions
-    
-    def _match_question_pattern(self, text: str) -> re.Match:
-        """Match text against various question patterns."""
-        patterns = [
-            # Numbered questions (1., 2., etc.)
-            r'^(\d+)[\.\)\]\}\s]\s*(.*)',
-            # Lettered questions (a), b), etc.)
-            r'^\(?([a-z])\)\s*(.*)',
-            # Q1, Q2 or Q1:, Q2:
-            r'^[Qq]\s*(\d+)[\.\)\:]?\s*(.*)',
-            # Question 1, Problem 2, etc.
-            r'^(?:Question|Problem|Exercise|Task)\s*(\d+)[\.\)\: ]?\s*(.*)',
-            # Section-based numbering (1.1, 1.2, etc.)
-            r'^(\d+\.\d+)[\.\)\s]\s*(.*)',
-            # Bullet points with numbers or letters
-            r'^[•\-*]\s*(\d+|[a-z])\)?\s*(.*)'
-        ]
-        
-        for pattern in patterns:
-            match = re.match(pattern, text)
-            if match:
-                return match
-        return None
-    
-    def _determine_question_type(self, text: str) -> str:
-        """
-        Determine the type of question based on its content, structure, and keywords.
-        Returns one of: 'Multiple Choice', 'True/False', 'Matching', 'Fill-in-the-Blank', 
-        'Short Answer', 'Long Answer', 'Problem Solving', 'Diagram-based', 'Essay', 'Calculation',
-        'Proof', 'Case Study', or 'Other'.
-        """
-        text_lower = text.lower().strip()
-        
-        # Check for multiple choice (A), B), C), etc. or (i), (ii), (iii), etc.)
-        if (re.search(r'\b(a|b|c|d|e)\)', text_lower) or 
-            re.search(r'\([ivx]+\)', text_lower) or
-            re.search(r'\b(true|false|t|f)\b', text_lower, re.IGNORECASE)):
-            return "Multiple Choice"
-            
-        # Check for true/false questions
-        if (re.search(r'\b(true|false)\b', text_lower) and 
-            any(word in text_lower for word in ['circle', 'select', 'choose', 'tick', 'mark'])):
-            return "True/False"
-            
-        # Check for matching questions
-        if (re.search(r'match\s+(?:column|the following|items?|pairs?|statements?)', text_lower) or
-            re.search(r'column\s+(a|i).*column\s+(b|ii)', text_lower, re.DOTALL)):
-            return "Matching"
-            
-        # Check for fill-in-the-blank
-        if (re.search(r'\b(?:fill\s*in|complete|fill\s*the\s*blank)', text_lower) or
-            re.search(r'\b_+\b', text) or  # Underscore placeholders
-            re.search(r'\b(?:write|provide|give|state)\s+(?:the|a)?\s*[^\n?]*\?', text_lower)):
-            return "Fill-in-the-Blank"
-        
-        # Check for diagram-based questions
-        if self._contains_diagram_marker(text_lower):
-            return "Diagram-based"
-            
-        # Check for calculation problems
-        if (any(word in text_lower for word in ['calculate', 'compute', 'solve for', 'find', 'determine', 'evaluate', 'simplify']) or
-            re.search(r'\b(?:what is|what are|how (?:much|many|long|far|fast|tall|wide|high))\b', text_lower) or
-            self._contains_formula(text_lower)):
-            return "Problem Solving"
-            
-        # Check for proof questions
-        if (any(word in text_lower for word in ['prove', 'show that', 'demonstrate', 'verify', 'derive']) or
-            re.search(r'\b(?:prove|show)\s+(?:that\s+)?[A-Z]', text)):
-            return "Proof"
-            
-        # Check for case studies
-        if (any(word in text_lower for word in ['case study', 'case of', 'scenario', 'situation']) or
-            re.search(r'\bgiven\s+(?:that\s+)?[A-Z]', text)):
-            return "Case Study"
-            
-        # Check for essay questions
-        if (any(word in text_lower for word in ['discuss', 'analyze', 'critique', 'evaluate', 'justify', 'examine', 'explore', 'elaborate', 'compare and contrast']) or
-            len(text.split()) > 50):  # Long questions are likely essays
-            return "Essay"
-            
-        # Check for short answer
-        if (any(word in text_lower for word in ['what', 'when', 'where', 'who', 'which', 'why', 'how', 'name', 'list']) or
-            '?' in text_lower or
-            len(text.split()) < 30):  # Short questions
-            return "Short Answer"
-            
-        # Default to long answer for anything that doesn't fit above
-        return "Long Answer"
-    
-    def _extract_marks(self, text: str) -> int:
-        """Extract marks from question text if specified."""
-        marks_match = re.search(r'\((\d+)\s*(?:marks?|points?)\)', text, re.IGNORECASE)
-        if marks_match:
-            return int(marks_match.group(1))
-        
-        # Check for marks at the end of the question
-        marks_match = re.search(r'\[(\d+)\s*(?:marks?|points?)\]', text, re.IGNORECASE)
-        if marks_match:
-            return int(marks_match.group(1))
-            
-        return 1  # Default marks
-    
-    def _contains_formula(self, text: str) -> bool:
-        """Check if question contains mathematical formulas with enhanced detection."""
-        # Basic math symbols
-        math_symbols = r'[∑∫∂∆√∛∜∞≤≥≠≈≡±×÷∈∉⊆⊂∪∩∅]|\\[a-zA-Z]+|\^[0-9a-zA-Z{}()]+|_[0-9a-zA-Z{}()]+|\b(?:sin|cos|tan|cot|sec|csc|log|ln|exp|sqrt|integral|derivative|lim|sum|prod|int|iint|iiint)\b'
-        
-        # Common formula patterns
-        formula_patterns = [
-            r'\$[^$]+\$',  # LaTeX inline math
-            r'\\\(.*?\\\)|\\\[.*?\\\]',  # LaTeX display math
-            r'\b(?:eq\.?|equation|formula|theorem|proof|corollary|lemma|proposition)\b',
-            r'[a-zA-Z]\s*[=≠≈]\s*[a-zA-Z0-9+\-*/^()]+',  # Equations like x = 2y + 3
-            r'\d+\s*[a-zA-Zα-ωΑ-Ω]\b',  # Variables with coefficients
-            r'[a-zA-Z]\s*[+\-*/^]\s*[a-zA-Z0-9()]',  # Basic operations with variables
-            r'\b(?:if|then|therefore|because|since|given|let|assume|suppose|consider)\b.*?[=≠≈<>]',  # Conditional math
-        ]
-        
-        # Check for any math symbols or patterns
-        if re.search(math_symbols, text, re.IGNORECASE):
-            return True
-            
-        # Check for formula patterns
-        if any(re.search(pattern, text, re.IGNORECASE | re.DOTALL) for pattern in formula_patterns):
-            return True
-            
-        # Check for common math notation
-        if re.search(r'[a-zA-Z]\s*[{}]\s*[=:]', text):  # Set notation or function definitions
-            return True
-            
-        return False
-    
-    def _is_question_end(self, line: str, question_text: List[str]) -> bool:
-        """
-        Determine if the current line indicates the end of a question.
-        
-        Args:
-            line: The current line being processed
-            question_text: List of lines in the current question
-            
-        Returns:
-            bool: True if this line indicates the end of the question
-        """
-        # Common question endings
-        endings = [
-            r'\b(?:end\s+of\s+questions?|stop|that\s+is\s+all|no\s+more\s+questions)',
-            r'\b(?:total|maximum|max)\s*[\[({]?\s*\d+\s*(?:marks?|points?|pts?\b)\s*[\])}]?',
-            r'\b(?:page|p\.?\s*)\d+\s*(?:of|/)\s*\d+\s*$',
-            r'\b(?:continued\s+on\s+next\s+page|cont\.?\s*\d+)\b',
-            r'\b(?:section|part|chapter)\s+[A-Z0-9]+\b',
-            r'^\s*\*{3,}\s*$',  # Lines with *** or more
-            r'^\s*_{3,}\s*$',  # Lines with ___ or more
-            r'^\s*-{3,}\s*$'   # Lines with --- or more
-        ]
-        
-        # Check for ending patterns
-        if any(re.search(pattern, line, re.IGNORECASE) for pattern in endings):
-            return True
-            
-        # Check if this looks like the start of a new section or header
-        if (re.match(r'^\s*[A-Z][A-Z\s]+$', line) and  # All caps line
-            len(line.split()) < 5 and  # Short line (likely a header)
-            len(question_text) > 1):  # Already have some question text
-            return True
-            
-        # Check for page numbers or footers
-        if (re.search(r'^\s*\d+\s*$', line) or  # Just a number
-            re.search(r'^[A-Za-z]+\s+\d+\s*$', line)):  # Month Year or similar
-            return True
-            
-        return False
-        
-    def _extract_multiple_choice_options(self, question: ExtractedQuestion, question_text: List[str]) -> None:
-        """
-        Extract multiple choice options from question text and update the question object.
-        
-        Args:
-            question: The question object to update
-            question_text: List of text lines for the question
-        """
-        options = {}
-        current_option = None
-        option_pattern = re.compile(r'^\s*([a-zA-Z]|[ivx]+\)|\d+\.)\s*(.*)')
-        
-        # Process each line to find options
-        for line in question_text:
-            match = option_pattern.match(line)
-            if match:
-                option_key = match.group(1).strip().lower()
-                option_text = match.group(2).strip()
-                
-                # Skip if this looks like part of the question text
-                if current_option is None and len(option_text.split()) > 5:  # Too long for an option
-                    continue
-                    
-                current_option = option_key
-                options[option_key] = option_text
-            elif current_option is not None:
-                # Continue the current option if the line is indented or starts with a space
-                if line.startswith((' ', '\t')) and line.strip():
-                    options[current_option] += ' ' + line.strip()
-        
-        # Update the question object with the extracted options
-        if options:
-            if not hasattr(question, 'metadata'):
-                question.metadata = {}
-            question.metadata['options'] = options
-            
-            # If we have a question mark in the first line, try to separate the question from options
-            first_line = question_text[0] if question_text else ''
-            if '?' in first_line and len(question_text) > 1:
-                question_parts = first_line.split('?', 1)
-                if len(question_parts) > 1 and question_parts[1].strip():
-                    question.question_text = question_parts[0] + '?'
-                    # The rest might be part of the first option
-                    first_option = question_parts[1].strip()
-                    if first_option and not any(k in first_option.lower() for k in options.keys()):
-                        # If we don't already have this as an option, add it
-                        first_letter = chr(ord('a') + len(options))
-                        options[first_letter] = first_option
-    
-    def _contains_diagram_marker(self, text: str) -> bool:
-        """Check if question contains diagram-related markers with enhanced detection."""
-        # Basic diagram indicators
-        diagram_indicators = [
-            r'\b(?:diagram|figure|draw|sketch|illustration|graph|chart|plot|image|picture|schematic|blueprint|map)\b',
-            r'\blabel\s*(?:the|each|all|any|every|some|these|those|following|below|above|on|in|at|for|with|of)?\s*',
-            r'\b(?:show|indicate|mark|identify|point out|highlight|circle|box|shade|color|colour|outline|trace|plot)\b.*\b(on|in|at|for|with|of)\b.*\b(diagram|figure|graph|chart|image|picture|drawing|illustration)',
-            r'\b(refer|according|see|based on|using|use|given|following|shown|displayed|illustrated|depicted|represented)\b.*\b(diagram|figure|graph|chart|image|picture|drawing|illustration)',
-            r'\b(diagram|figure|graph|chart|image|picture|drawing|illustration)\s*[0-9]*\s*(?:shows|showing|illustrates|depicts|represents|demonstrates|presents|displays|contains|includes)',
-            r'\b(?:as|like|similar to|resembling|in the style of|in the form of|in the shape of|in the pattern of)\b.*\b(diagram|figure|graph|chart|image|picture|drawing|illustration)',
-            r'\b(?:with|having|containing|including|featuring|showing|displaying|illustrating|depicting|representing|demonstrating|presenting)\b.*\b(diagram|figure|graph|chart|image|picture|drawing|illustration)',
-        ]
-        
-        # Check for any diagram indicators
-        if any(re.search(pattern, text, re.IGNORECASE) for pattern in diagram_indicators):
-            return True
-            
-        # Check for coordinate system references
-        if re.search(r'\b(?:x-?axis|y-?axis|origin|coordinate\s*system|grid|axes|quadrant|abscissa|ordinate)\b', text, re.IGNORECASE):
-            return True
-            
-        # Check for geometric shape references
-        if re.search(r'\b(?:point|line|segment|ray|angle|triangle|square|rectangle|circle|ellipse|polygon|polyhedron|prism|pyramid|cylinder|cone|sphere|cube|rhombus|trapezoid|parallelogram|pentagon|hexagon|octagon|dodecagon|tetrahedron|octahedron|dodecahedron|icosahedron|ellipsoid|hyperboloid|paraboloid|torus)\b', text, re.IGNORECASE):
-            return True
-            
-        return False
-    
-    def __del__(self):
-        """Ensure the PDF document is properly closed."""
-        if hasattr(self, 'doc'):
-            self.doc.close()
-
-
-class QuestionExtractor:
-    def __init__(self):
-        self.stop_words = set(stopwords.words('english'))
-        self.current_section = ""
         self.progress_callback = None
-        self.total_pages = 0
-        
-        # Enhanced question patterns with better support for different formats
-        self.question_patterns = [
-            # Numbered questions (1., 2., etc.)
-            r'^(\d+)[\.\)\]\}\s]\s*',
-            # Lettered questions (a), b), etc.)
-            r'\(?([a-z])\)\s*',
-            # Roman numerals (i., ii., etc.)
-            r'([ivx]+)[\.\)\s]\s*',
-            # Q1, Q2 or Q1:, Q2:
-            r'[Qq]\s*(\d+)[\.\)\:]\s*',
-            # Question 1, Problem 2, etc.
-            r'(?:Question|Problem|Exercise|Task)\s*(\d+)[\.\)\: ]?\s*',
-            # Section-based numbering (1.1, 1.2, etc.)
-            r'(\d+\.\d+)[\.\)\s]\s*',
-            # Bullet points with numbers or letters
-            r'[•\-*]\s*(\d+|[a-z])\)?\s*'
-        ]
-        
-        # Keywords that might indicate a question
-        self.question_keywords = [
-            'what', 'when', 'where', 'why', 'how', 'explain', 'describe',
-            'calculate', 'solve', 'find', 'prove', 'show', 'determine',
-            'compare', 'contrast', 'discuss', 'evaluate', 'analyze', 'justify'
-        ]
-        
-        # Formula and math-related keywords
-        self.formula_keywords = [
-            'equation', 'formula', 'calculate', 'solve', 'find', 'derive', 'prove',
-            'compute', 'evaluate', 'simplify', 'factor', 'expand', 'integrate',
-            'differentiate', 'graph', 'plot', 'matrix', 'vector', 'theorem', 'proof'
-        ]
-        
-        # Difficulty indicators
-        self.difficulty_indicators = {
-            'easy': ['define', 'list', 'identify', 'name', 'recall', 'state', 'match'],
-            'medium': ['explain', 'describe', 'summarize', 'classify', 'compare', 'contrast'],
-            'hard': ['analyze', 'evaluate', 'justify', 'critique', 'design', 'formulate', 'prove']
-        }
-    
+
+    def set_progress_callback(self, cb):
+        self.progress_callback = cb
+
+    def _progress(self, page, msg):
+        if self.progress_callback:
+            self.progress_callback(page, self.total_pages, msg)
+
+    def close(self):
+        try:
+            self.doc.close()
+        except Exception:
+            pass
+
+    # ------------------------------------------------------------------ #
+    def has_text_layer(self) -> bool:
+        return any(len(p.get_text().strip()) > 50 for p in self.doc)
+
+    def _lines(self):
+        """Yield (page_no, cleaned_line, raw_line) for every useful line."""
+        for idx, page in enumerate(self.doc):
+            pno = idx + 1
+            self._progress(idx, f"Reading page {pno}/{self.total_pages}…")
+            raw_lines = page.get_text('text').split('\n')
+            for li, raw in enumerate(raw_lines):
+                raw = raw.strip()
+                if not raw:
+                    continue
+                if any(p.search(raw) for p in _STOP):
+                    return
+                # page number printed at the top of the page
+                if li < 3 and raw == str(pno):
+                    continue
+                if any(p.search(raw) for p in _BOILERPLATE):
+                    continue
+                had_dots = bool(_DOTS.search(raw))
+                line = re.sub(r'\s+', ' ', _DOTS.sub(' ', raw)).strip()
+                if not line:
+                    continue
+                # answer lines like "IPv4 ........" / "1 ........" → drop label
+                if had_dots and len(line.split()) <= 2 and not _MARKS.search(line):
+                    continue
+                yield pno, line, raw
+
+    # ------------------------------------------------------------------ #
+    def extract_questions(self) -> List[ExtractedQuestion]:
+        lines = list(self._lines())
+        roots: List[_Node] = []
+        state = {'section': '', 'section_restart': False}
+        stack: List[_Node] = []          # current path: [question, part, subpart]
+        sections: Dict[int, str] = {}
+
+        def current():
+            return stack[-1] if stack else None
+
+        def ctx_for(level):
+            parts = []
+            for n in stack[:level]:
+                t = ' '.join(n.lines).strip()
+                if t:
+                    parts.append(t)
+            return ' '.join(parts)
+
+        def open_node(label, level, page, text):
+            del stack[level:]
+            node = _Node(label=label, level=level, page=page, context=ctx_for(level))
+            if level == 0:
+                roots.append(node)
+                sections[id(node)] = state['section']
+            else:
+                stack[level - 1].children.append(node)
+            stack.append(node)
+            if text:
+                consume(text, page)
+
+        def expected_letter():
+            if len(stack) >= 2:
+                return chr(ord(stack[1].label) + 1) if stack[1].label.isalpha() else 'a'
+            return 'a'
+
+        def expected_roman():
+            if len(stack) >= 3 and stack[2].label in _ROMAN:
+                i = _ROMAN.index(stack[2].label) + 1
+                return _ROMAN[i] if i < len(_ROMAN) else None
+            return 'i'
+
+        def try_part(text, page) -> bool:
+            if not stack:
+                return False
+            m = _ROMAN_RE.match(text)
+            if m:
+                label = m.group(1) or m.group(3)
+                rest = m.group(2) if m.group(1) else m.group(4)
+                # "(i)" right after "(h)" is a letter, not a roman numeral
+                is_letter = (label == 'i' and expected_letter() == 'i') or \
+                            (label in ('v', 'x') and expected_letter() == label and expected_roman() != label)
+                if not is_letter and label in (expected_roman(), 'i'):
+                    if len(stack) < 2:      # sub-part directly under a question
+                        open_node('a', 1, page, '')
+                        stack[1].label = ''
+                    open_node(label, 2, page, rest)
+                    return True
+            m = _LETTER.match(text)
+            if m:
+                label = m.group(1) or m.group(3)
+                rest = m.group(2) if m.group(1) else m.group(4)
+                if label in (expected_letter(), 'a') and (m.group(1) or len(rest.split()) >= 2):
+                    open_node(label, 1, page, rest)
+                    return True
+            return False
+
+        def consume(text, page):
+            """Add text to the current node, splitting on marks tokens."""
+            while text:
+                m = _MARKS.search(text)
+                before = text[:m.start()] if m else text
+                before = before.strip()
+                if before:
+                    if not try_part(before, page):
+                        node = current()
+                        if node is None:
+                            return
+                        if node.closed and node.level > 0:
+                            # text after a finished part = context for next sibling
+                            stack[node.level - 1].lines.append(before)
+                        else:
+                            node.lines.append(before)
+                if not m:
+                    return
+                node = current()
+                if node is not None and not node.closed:
+                    node.marks = int(next(g for g in m.groups() if g))
+                    node.closed = True
+                text = text[m.end():].strip()
+
+        for i, (page, line, raw) in enumerate(lines):
+            sm = _SECTION.match(line)
+            if sm and len(line.split()) <= 8:
+                state['section'] = line
+                state['section_restart'] = True
+                continue
+
+            tm = _TOP.match(line)
+            if tm and not _DOTS.search(raw):
+                num, rest = int(tm.group(1)), tm.group(2).strip()
+                last = int(roots[-1].label) if roots else 0
+                ok_number = (num in (last + 1, last + 2)) or \
+                            (not roots and num <= 3) or \
+                            (state['section_restart'] and num == 1)
+                ok_text = (not rest and self._next_is_text(lines, i)) or \
+                          rest.startswith('(') or bool(_SENTENCE.search(rest))
+                if ok_number and ok_text:
+                    state['section_restart'] = False
+                    open_node(str(num), 0, page, rest)
+                    continue
+
+            if stack:
+                consume(line, page)
+
+        self._progress(self.total_pages - 1, "Structuring questions…")
+        out: List[ExtractedQuestion] = []
+        for root in roots:
+            self._collapse_mcq(root)
+            for leaf, number in self._leaves(root, root.label):
+                q = self._to_question(leaf, number, sections.get(id(root), ''))
+                if q:
+                    out.append(q)
+        return out
+
+    # ------------------------------------------------------------------ #
+    @staticmethod
+    def _next_is_text(lines, i) -> bool:
+        for _p, nxt, _r in lines[i + 1:i + 3]:
+            if re.match(r'^\(?[a-z]\)', nxt) or _SENTENCE.search(nxt):
+                return True
+        return False
+
+    def _collapse_mcq(self, node: _Node):
+        """(a)…(d) options with no marks are answer choices, not parts."""
+        for c in node.children:
+            self._collapse_mcq(c)
+        kids = node.children
+        if len(kids) >= 3 and all(k.marks is None and not k.children for k in kids) and \
+                all(len(' '.join(k.lines).split()) <= 15 for k in kids):
+            opts = [f"({k.label}) {' '.join(k.lines)}" for k in kids]
+            node.lines.append(' '.join(opts))
+            node.children = []
+            node.mcq = True
+
+    def _leaves(self, node: _Node, number: str):
+        if not node.children:
+            yield node, number
+            return
+        for c in node.children:
+            lbl = f"({c.label})" if c.label else ''
+            yield from self._leaves(c, number + lbl)
+
+    def _to_question(self, leaf: _Node, number: str, section: str) -> Optional[ExtractedQuestion]:
+        own = ' '.join(leaf.lines).strip()
+        if len(re.findall(r'[A-Za-z]{2,}', own)) < 3:
+            return None
+        text = f"{leaf.context}\n{own}".strip() if leaf.context else own
+        text = re.sub(r'[ \t]+', ' ', text)
+        is_mcq = getattr(leaf, 'mcq', False)
+        q = ExtractedQuestion(
+            question_number=number[:10],
+            question_text=text,
+            page_number=leaf.page,
+            section=section[:255],
+            marks=leaf.marks or 0,
+            has_formula=bool(re.search(r'[=∑∫√^]|\\frac|\\sqrt', own)),
+            has_diagram=bool(re.search(r'\b(diagram|figure|fig\.|draw|sketch|graph)\b', own, re.I)),
+            has_table=bool(re.search(r'\btable\b', own, re.I)),
+        )
+        q.question_type = 'Multiple Choice' if is_mcq else _question_type(own)
+        if not q.marks:
+            q.marks = 1 if q.question_type == 'Multiple Choice' else _estimate_marks(own)
+            q.marks_estimated = True
+        return q
+
+    def __del__(self):
+        self.close()
+
+
+# ---------------------------------------------------------------------------
+# Heuristics shared by extraction and manual edits
+# ---------------------------------------------------------------------------
+_EASY_VERBS = r'\b(define|state|list|name|identify|give|recall|label|tick|circle|what is|write down|convert)\b'
+_HARD_VERBS = r'\b(evaluate|justify|design|discuss|analy[sz]e|critically|prove|derive|compare and contrast|assess|develop|construct an algorithm|write an algorithm|implement)\b'
+
+
+_MCQ_OPTIONS = re.compile(r'(?:^|\s)\(?a[).]\s.+\s\(?b[).]\s.+\s\(?c[).]\s', re.IGNORECASE | re.DOTALL)
+
+
+def _question_type(text: str) -> str:
+    t = text.lower()
+    if _MCQ_OPTIONS.search(text):
+        return 'Multiple Choice'
+    if re.search(r'\b(draw|sketch)\b', t):
+        return 'Diagram-based'
+    if re.search(r'\bcomplete the (table|description|diagram|code)\b|\bfill in\b', t):
+        return 'Fill in the Blanks'
+    if re.search(r'\btrue or false\b', t):
+        return 'True/False'
+    if re.search(r'\b(calculate|compute|solve|evaluate the|find the value|work out|convert|add these)\b', t):
+        return 'Problem Solving'
+    if re.search(r'\b(prove|derive|show that)\b', t):
+        return 'Proof'
+    if re.search(r'\b(write|design|construct) (an? )?(\w+ )?(algorithm|program|code|pseudocode|query|function)\b', t):
+        return 'Programming'
+    if re.search(_HARD_VERBS, t) or len(t.split()) > 60:
+        return 'Long Answer'
+    return 'Short Answer'
+
+
+def _estimate_marks(text: str) -> int:
+    t = text.lower()
+    if re.search(_HARD_VERBS, t):
+        return 8
+    if re.search(r'\b(describe|explain|differentiate|distinguish|compare|illustrate|outline)\b', t):
+        return 4
+    if re.search(_EASY_VERBS, t):
+        return 2
+    return 3
+
+
+def infer_difficulty(text: str, marks: int) -> str:
+    """Blend Bloom-style verbs with the marks the examiner allocated."""
+    t = (text or '').lower()
+    score = 0 if marks <= 2 else (1 if marks <= 5 else 2)
+    if re.search(_HARD_VERBS, t):
+        score += 1
+    elif re.search(_EASY_VERBS, t) and not re.search(r'\b(explain|describe)\b', t):
+        score -= 1
+    return ['easy', 'medium', 'hard'][max(0, min(2, score))]
+
+
+def normalise_text(text: str) -> str:
+    return re.sub(r'[^a-z0-9]+', ' ', (text or '').lower()).strip()
+
+
+# ===========================================================================
+# Categorisation
+# ===========================================================================
+def _tokens(text: str) -> List[str]:
+    words = re.findall(r'[a-zA-Z][a-zA-Z0-9+#]*', (text or '').lower())
+    return [_STEMMER.stem(w) for w in words
+            if len(w) > 1 and w not in _STOPWORDS and w not in _EXAM_WORDS]
+
+
+class QuestionCategoriser:
+    """
+    Scores questions against a subject's units and topics.
+
+    A unit's profile = its name + description + every topic name/description
+    under it, so units with good topics match well even with no description.
+    The TF-IDF model is fitted on the profiles *and* the questions so that
+    words common across the whole paper don't dominate.  Literal phrase
+    matches of a unit/topic name give an extra boost.
+    """
+    MIN_SCORE = 0.06
+
+    def __init__(self, subject_id: int):
+        from models import Unit, Topic
+        self.units = Unit.query.filter_by(subject_id=subject_id).order_by(Unit.order_index).all()
+        self.topics = (Topic.query.join(Unit).filter(Unit.subject_id == subject_id).all()
+                       if self.units else [])
+
+    @property
+    def available(self) -> bool:
+        return bool(self.units)
+
+    def _profile(self, name, desc, extra=''):
+        return f"{name} {name} {desc or ''} {extra}"
+
+    @staticmethod
+    def _phrase_boost(q_tokens: set, name: str) -> float:
+        nt = set(_tokens(name))
+        if not nt:
+            return 0.0
+        # only a full-name hit counts; partial hits on generic words ("system")
+        # are noise and TF-IDF already scores shared words
+        return 0.3 if nt <= q_tokens else 0.0
+
+    @staticmethod
+    def _weighted(text: str) -> str:
+        """Parent context is on the first line(s); the part's own question on the
+        last line. Count the part's own words double so a shared stem doesn't
+        send every part to the same unit."""
+        context, _, own = (text or '').rpartition('\n')
+        return f"{context} {own} {own}" if context else own
+
+    def categorise(self, questions, respect_manual=True) -> Tuple[int, int]:
+        """Assign unit/topic in place. Returns (#with unit, #considered)."""
+        if not self.available or not questions:
+            return 0, 0
+        todo = [q for q in questions
+                if not (respect_manual and (q.unit_confidence or 0) >= 1.0)]
+        if not todo:
+            return 0, 0
+
+        unit_docs = []
+        for u in self.units:
+            extra = ' '.join(f"{t.name} {t.description or ''}" for t in self.topics if t.unit_id == u.id)
+            unit_docs.append(self._profile(u.name, u.description, extra))
+        topic_docs = [self._profile(t.name, t.description) for t in self.topics]
+        q_docs = [self._weighted(q.question_text) for q in todo]
+
+        vec = TfidfVectorizer(tokenizer=_tokens, lowercase=False, token_pattern=None,
+                              ngram_range=(1, 2), sublinear_tf=True)
+        try:
+            mat = vec.fit_transform(unit_docs + topic_docs + q_docs)
+        except ValueError:  # empty vocabulary
+            return 0, len(todo)
+        nu, nt = len(unit_docs), len(topic_docs)
+        U, T, Q = mat[:nu], mat[nu:nu + nt], mat[nu + nt:]
+        su = cosine_similarity(Q, U)
+        st = cosine_similarity(Q, T) if nt else None
+
+        assigned = 0
+        for i, q in enumerate(todo):
+            qt = set(_tokens(q.question_text.rpartition('\n')[2]))
+            u_scores = [su[i, j] + self._phrase_boost(qt, u.name) for j, u in enumerate(self.units)]
+            t_scores = ([st[i, j] + self._phrase_boost(qt, t.name) for j, t in enumerate(self.topics)]
+                        if nt else [])
+
+            # a strong topic hit also votes for its unit
+            for j, t in enumerate(self.topics):
+                k = next(k for k, u in enumerate(self.units) if u.id == t.unit_id)
+                u_scores[k] = max(u_scores[k], 0.8 * t_scores[j])
+
+            bu = max(range(nu), key=lambda k: u_scores[k])
+            q.unit_id, q.topic_id = None, None
+            q.unit_confidence, q.topic_confidence = 0.0, 0.0
+            if u_scores[bu] < self.MIN_SCORE:
+                continue
+            q.unit_id = self.units[bu].id
+            q.unit_confidence = round(min(u_scores[bu], 0.99), 3)
+            assigned += 1
+
+            cands = [(t_scores[j], t) for j, t in enumerate(self.topics) if t.unit_id == q.unit_id]
+            if cands:
+                score, topic = max(cands, key=lambda x: x[0])
+                if score >= self.MIN_SCORE:
+                    q.topic_id = topic.id
+                    q.topic_confidence = round(min(score, 0.99), 3)
+        return assigned, len(todo)
+
+
+# ===========================================================================
+# Selection
+# ===========================================================================
+class QuestionSelector:
+    """Choose questions totalling exactly `total_marks` where possible."""
+
+    def __init__(self, subject_id, unit_ids=None, topic_ids=None):
+        self.subject_id = subject_id
+        self.unit_ids = [int(u) for u in (unit_ids or []) if u]
+        self.topic_ids = [int(t) for t in (topic_ids or []) if t]
+
+    # ------------------------------------------------------------------ #
+    def pool(self):
+        from app import db
+        from models import Question, QuestionDocument, Unit, Topic
+
+        q = (Question.query
+             .outerjoin(Unit, Question.unit_id == Unit.id)
+             .outerjoin(QuestionDocument, Question.document_id == QuestionDocument.id)
+             .filter(db.or_(Unit.subject_id == self.subject_id,
+                            QuestionDocument.subject_id == self.subject_id))
+             .filter(db.or_(QuestionDocument.id.is_(None),
+                            QuestionDocument.status.is_(None),
+                            QuestionDocument.status != 'rejected'))
+             .filter(Question.marks > 0))
+
+        if self.unit_ids:
+            topics = Topic.query.filter(Topic.id.in_(self.topic_ids)).all() if self.topic_ids else []
+            conds = []
+            for uid in self.unit_ids:
+                tids = [t.id for t in topics if t.unit_id == uid]
+                conds.append(Question.topic_id.in_(tids) if tids else Question.unit_id == uid)
+            q = q.filter(db.or_(*conds))
+        elif self.topic_ids:
+            q = q.filter(Question.topic_id.in_(self.topic_ids))
+
+        seen, unique = set(), []
+        for item in q.order_by(Question.id).all():
+            key = normalise_text(item.question_text)
+            if key not in seen:
+                seen.add(key)
+                unique.append(item)
+        return unique
+
+    # ------------------------------------------------------------------ #
+    @staticmethod
+    def _exact_subset(items, target):
+        """Smallest-count subset of items whose marks sum to target (or None)."""
+        best = {0: []}
+        for it in items:
+            for s, chosen in list(best.items()):
+                ns = s + it.marks
+                if ns <= target and (ns not in best or len(best[ns]) > len(chosen) + 1):
+                    best[ns] = chosen + [it]
+        return best.get(target)
+
+    def _round_robin(self, items, budget, selected_ids):
+        """Pick items fitting `budget`, alternating between units for spread."""
+        groups: Dict[Optional[int], list] = {}
+        for it in items:
+            groups.setdefault(it.unit_id, []).append(it)
+        for g in groups.values():
+            random.shuffle(g)
+        order = list(groups.keys())
+        random.shuffle(order)
+        picked, spent = [], 0
+        progress = True
+        while progress and spent < budget:
+            progress = False
+            for k in order:
+                g = groups[k]
+                while g:
+                    it = g.pop()
+                    if it.id in selected_ids:
+                        continue
+                    if spent + it.marks <= budget:
+                        picked.append(it)
+                        selected_ids.add(it.id)
+                        spent += it.marks
+                        progress = True
+                        break
+        return picked, spent
+
+    def select(self, total_marks, difficulty_distribution, question_ids=None):
+        from models import Question
+
+        info = {'warnings': [], 'requested_marks': total_marks}
+        pool = self.pool()
+        info['pool_size'] = len(pool)
+        info['available_marks'] = sum(q.marks for q in pool)
+
+        if question_ids:   # re-use the exact set the user previewed
+            ids = [int(i) for i in question_ids]
+            allowed = {q.id: q for q in pool}
+            selected = [allowed[i] for i in ids if i in allowed]
+            if len(selected) != len(ids):
+                info['warnings'].append('Some previewed questions are no longer available.')
+        elif not pool:
+            return [], info
+        else:
+            selected = self._select_new(pool, total_marks, difficulty_distribution, info)
+
+        unit_order = {}
+        for q in selected:
+            if q.unit is not None:
+                unit_order[q.id] = (q.unit.order_index or 0, q.unit.id)
+        selected.sort(key=lambda q: (unit_order.get(q.id, (999, 0)), q.document_id or 0, q.id))
+
+        got = sum(q.marks for q in selected)
+        info['selected_marks'] = got
+        info['question_ids'] = [q.id for q in selected]
+        info['by_difficulty'] = {d: sum(q.marks for q in selected if (q.difficulty_level or 'medium') == d)
+                                 for d in ('easy', 'medium', 'hard')}
+        if got < total_marks:
+            info['warnings'].append(
+                f"Only {got} of {total_marks} marks could be filled from {len(pool)} matching "
+                f"questions ({info['available_marks']} marks available). Upload more papers, "
+                f"widen the unit selection, or lower the total marks.")
+        return selected, info
+
+    def _select_new(self, pool, total, dist, info):
+        by_diff = {'easy': [], 'medium': [], 'hard': []}
+        for q in pool:
+            by_diff.get((q.difficulty_level or 'medium').lower(), by_diff['medium']).append(q)
+
+        # mark targets per difficulty, rounding so they sum to total
+        targets = {d: int(round(total * dist.get(d, 0))) for d in by_diff}
+        diff = total - sum(targets.values())
+        targets[max(targets, key=lambda d: dist.get(d, 0))] += diff
+
+        selected, ids = [], set()
+        for d, target in targets.items():
+            if target <= 0:
+                continue
+            picked, spent = self._round_robin(by_diff[d], target, ids)
+            selected += picked
+            if spent < target:
+                avail = sum(q.marks for q in by_diff[d])
+                if avail < target:
+                    info['warnings'].append(
+                        f"Not enough {d} questions ({avail} marks available for a {target}-mark target); "
+                        f"filled from other difficulty levels.")
+
+        remaining = total - sum(q.marks for q in selected)
+        if remaining > 0:
+            rest = [q for q in pool if q.id not in ids]
+            exact = self._exact_subset(sorted(rest, key=lambda q: random.random()), remaining)
+            if exact is not None:
+                selected += exact
+            else:
+                picked, _ = self._round_robin(rest, remaining, ids)
+                selected += picked
+                remaining = total - sum(q.marks for q in selected)
+                # last resort: swap one chosen question for a bigger unused one
+                if remaining > 0:
+                    unused = [q for q in pool if q.id not in ids]
+                    for s in list(selected):
+                        swap = next((u for u in unused if u.marks - s.marks == remaining), None)
+                        if swap:
+                            selected[selected.index(s)] = swap
+                            break
+        return selected
+
+
+# ===========================================================================
+# Façade used by routes.py
+# ===========================================================================
+class QuestionExtractor:
+
+    def __init__(self):
+        self.progress_callback = None
+
     def set_progress_callback(self, callback):
-        """Set a callback function to report progress.
-        
-        The callback should accept the following parameters:
-        - current_page: Current page being processed
-        - total_pages: Total number of pages
-        - message: Optional status message
-        """
         self.progress_callback = callback
-    
-    def _report_progress(self, current_page, message=None):
-        """Report progress using the callback if available."""
-        if self.progress_callback and self.total_pages > 0:
-            self.progress_callback(current_page, self.total_pages, message)
-        
-    def process_document(self, document_id):
-        """Process a document and extract questions.
-        
-        Args:
-            document_id: ID of the document to process
-            
-        Returns:
-            bool: True if processing was successful, False otherwise
-        """
-        document = QuestionDocument.query.get(document_id)
+
+    # ------------------------------------------------------------------ #
+    def process_document(self, document_id: int, replace_existing: bool = False) -> bool:
+        from app import app, db
+        from models import Question, QuestionDocument
+
+        document = db.session.get(QuestionDocument, document_id)
         if not document:
             app.logger.error(f"Document {document_id} not found")
             return False
-            
+
+        extractor = None
         try:
-            app.logger.info(f"Starting extraction for document {document_id}")
-            
-            # Open the PDF to get total pages for progress tracking
-            try:
-                doc = fitz.open(document.file_path)
-                self.total_pages = len(doc)
-                doc.close()
-                app.logger.info(f"Document has {self.total_pages} pages")
-            except Exception as e:
-                app.logger.warning(f"Could not get total pages for document {document_id}: {str(e)}")
-                self.total_pages = 0
-            
-            # Report initial progress
-            self._report_progress(0, "Starting document processing...")
-            
-            # Extract questions from PDF
+            document.update_status(QuestionDocument.STATUS_PROCESSING, "Opening document…", 5)
+            if not os.path.exists(document.file_path):
+                raise FileNotFoundError("The uploaded PDF file is missing on the server.")
+
             extractor = PDFQuestionExtractor(document.file_path)
-            
-            # Set up progress reporting for the extractor
-            def extraction_progress(page_num, total_pages, message):
-                self._report_progress(page_num, message)
-                
-            extractor.set_progress_callback(extraction_progress)
-            
-            # Extract questions with progress reporting
-            extracted_questions = extractor.extract_questions()
-            
-            # Report progress before saving to database
-            self._report_progress(
-                self.total_pages - 1 if self.total_pages > 0 else 0,
-                f"Extracted {len(extracted_questions)} questions. Saving to database..."
-            )
-            
-            # Save extracted questions to database
-            saved_count = 0
-            for eq in extracted_questions:
-                try:
-                    self.save_question({
-                        'question_number': eq.question_number,
-                        'question_text': eq.question_text,
-                        'page_number': eq.page_number,
-                        'section': eq.section,
-                        'question_type': eq.question_type,
-                        'marks': eq.marks,
-                        'has_formula': eq.has_formula,
-                        'has_diagram': eq.has_diagram,
-                        'metadata': json.dumps(eq.metadata) if hasattr(eq, 'metadata') else None
-                    }, document)
-                    saved_count += 1
-                    
-                    # Update progress every 5 questions
-                    if saved_count % 5 == 0:
-                        self._report_progress(
-                            self.total_pages - 1 if self.total_pages > 0 else 0,
-                            f"Saved {saved_count} of {len(extracted_questions)} questions..."
-                        )
-                        
-                except Exception as save_error:
-                    app.logger.error(f"Error saving question {eq.question_number if hasattr(eq, 'question_number') else 'unknown'}: {str(save_error)}", exc_info=True)
-                    continue  # Continue with next question even if one fails
-            
-            # Update document status
-            try:
-                document.extraction_status = 'completed'
-                document.total_questions = saved_count
-                document.processed_at = datetime.utcnow()
-                db.session.commit()
-                
-                app.logger.info(f"Successfully extracted and saved {saved_count} questions from document {document_id}")
-                return True
-                
-            except Exception as commit_error:
-                app.logger.error(f"Error updating document status: {str(commit_error)}", exc_info=True)
-                db.session.rollback()
-                raise  # Re-raise to be caught by outer exception handler
-                
+            document.total_pages = extractor.total_pages
+            document.processed_pages = 0
+            db.session.commit()
+
+            if not extractor.has_text_layer():
+                raise ValueError("This PDF has no selectable text (it looks scanned). "
+                                 "Please upload a text-based PDF.")
+
+            def _cb(page, total, msg=None):
+                document.processed_pages = min(page + 1, total)
+                document.update_status(QuestionDocument.STATUS_EXTRACTING,
+                                       msg or f"Page {page + 1}/{total}",
+                                       10 + int(70 * (page + 1) / max(total, 1)))
+
+            extractor.set_progress_callback(_cb)
+            extracted = extractor.extract_questions()
+            app.logger.info(f"Document {document_id}: parsed {len(extracted)} questions")
+
+            if not extracted:
+                raise ValueError("No questions were recognised. The paper should number questions "
+                                 "like '1', '1.', 'Q1' with parts '(a)', '(i)'.")
+
+            document.update_status(QuestionDocument.STATUS_SAVING,
+                                   f"Saving {len(extracted)} questions…", 85)
+
+            if replace_existing:
+                Question.query.filter_by(document_id=document.id).delete()
+                db.session.flush()
+
+            existing = {normalise_text(t) for (t,) in
+                        db.session.query(Question.question_text)
+                        .join(QuestionDocument, Question.document_id == QuestionDocument.id)
+                        .filter(QuestionDocument.subject_id == document.subject_id).all()}
+
+            new_questions, dupes = [], 0
+            for eq in extracted:
+                key = normalise_text(eq.question_text)
+                if key in existing:
+                    dupes += 1
+                    continue
+                existing.add(key)
+                q = Question(
+                    question_text=eq.question_text,
+                    question_type=eq.question_type,
+                    difficulty_level=infer_difficulty(eq.question_text, eq.marks),
+                    marks=eq.marks,
+                    has_image=eq.has_diagram,
+                    has_formula=eq.has_formula,
+                    has_table=eq.has_table,
+                    document_id=document.id,
+                    page_number=eq.page_number,
+                    question_number=eq.question_number,
+                    section=eq.section or None,
+                )
+                db.session.add(q)
+                new_questions.append(q)
+            db.session.flush()
+
+            document.update_status(QuestionDocument.STATUS_SAVING,
+                                   "Assigning questions to units and topics…", 92)
+            cat = QuestionCategoriser(document.subject_id)
+            assigned, _ = cat.categorise(new_questions)
+
+            estimated = sum(1 for e in extracted if e.marks_estimated)
+            msg = [f"Extracted {len(new_questions)} questions"]
+            if dupes:
+                msg.append(f"{dupes} duplicates skipped")
+            if not cat.available:
+                msg.append("subject has no units yet — add units, then re-categorise")
+            else:
+                msg.append(f"{assigned} assigned to a unit")
+            if estimated:
+                msg.append(f"marks estimated for {estimated}")
+
+            document.total_questions = Question.query.filter_by(document_id=document.id).count()
+            document.processed_pages = document.total_pages
+            document.update_status(QuestionDocument.STATUS_COMPLETED, '; '.join(msg)[:255], 100)
+            return True
+
         except Exception as e:
-            app.logger.error(f"Error processing document {document_id}: {str(e)}", exc_info=True)
+            app.logger.error(f"process_document({document_id}) failed: {e}", exc_info=True)
+            db.session.rollback()
             try:
-                if document:
-                    document.extraction_status = 'failed'
-                    db.session.commit()
-            except Exception as status_error:
-                app.logger.error(f"Error updating document status to failed: {str(status_error)}", exc_info=True)
+                document = db.session.get(QuestionDocument, document_id)
+                document.update_status(QuestionDocument.STATUS_FAILED, str(e)[:255], 100)
+            except Exception:
                 db.session.rollback()
             return False
-    
-    def extract_questions_from_pdf(self, pdf_path):
-        """Extract questions from a PDF file."""
-        try:
-            extractor = PDFQuestionExtractor(pdf_path)
-            extracted_questions = extractor.extract_questions()
-            
-            # Convert to list of dictionaries for compatibility
-            return [{
-                'question_number': q.question_number,
-                'question_text': q.question_text,
-                'page_number': q.page_number,
-                'section': q.section,
-                'question_type': q.question_type,
-                'marks': q.marks,
-                'has_formula': q.has_formula,
-                'has_diagram': q.has_diagram
-            } for q in extracted_questions]
-            
-        except Exception as e:
-            app.logger.error(f"Error extracting questions from PDF {pdf_path}: {str(e)}", exc_info=True)
-            return []
-    
-    def save_question(self, question_data, document):
-        """Save a question to the database."""
-        try:
-            question = Question(
-                question_number=question_data.get('question_number', ''),
-                question_text=question_data.get('question_text', ''),
-                page_number=question_data.get('page_number', 1),
-                question_type=question_data.get('question_type', 'text'),
-                marks=question_data.get('marks', 1),
-                has_formula=question_data.get('has_formula', False),
-                has_image=question_data.get('has_diagram', False),  # Map has_diagram to has_image
-                document_id=document.id,
-                created_at=datetime.utcnow()
-            )
-            db.session.add(question)
-            db.session.commit()
-            app.logger.debug(f"Saved question {question.id} for document {document.id}")
-            return question
-        except Exception as e:
-            app.logger.error(f"Error saving question for document {document.id}: {str(e)}", exc_info=True)
-            db.session.rollback()
-            return None
-    
-    def categorize_question(self, question, subject):
-        """Automatically categorize question by topic and unit."""
-        if not subject:
-            return
-            
-        # Get all units and topics for this subject
-        units = Unit.query.filter_by(subject_id=subject.id).all()
-        if not units:
-            return
-            
-        # Prepare text for analysis
-        question_text = question.question_text.lower()
-        tokens = word_tokenize(question_text)
-        tokens = [token for token in tokens if token.isalpha() and token not in self.stop_words]
-        clean_text = ' '.join(tokens)
-        
-        best_unit = None
-        best_topic = None
-        best_unit_score = 0
-        best_topic_score = 0
-        
-        # Compare with each unit and its topics
-        for unit in units:
-            unit_text = f"{unit.name} {unit.description or ''}".lower()
-            unit_score = self.calculate_similarity(clean_text, unit_text)
-            
-            if unit_score > best_unit_score:
-                best_unit_score = unit_score
-                best_unit = unit
-            
-            # Check topics within this unit
-            for topic in unit.topics:
-                topic_text = f"{topic.name} {topic.description or ''}".lower()
-                topic_score = self.calculate_similarity(clean_text, topic_text)
-                
-                if topic_score > best_topic_score:
-                    best_topic_score = topic_score
-                    best_topic = topic
-        
-        # Assign if confidence is above threshold
-        if best_unit_score > 0.1:  # Threshold for unit assignment
-            question.unit_id = best_unit.id
-            question.unit_confidence = best_unit_score
-            
-        if best_topic_score > 0.1:  # Threshold for topic assignment
-            question.topic_id = best_topic.id
-            question.topic_confidence = best_topic_score
-    
-    def calculate_similarity(self, text1, text2):
-        """Calculate similarity between two texts using TF-IDF."""
-        if not text1.strip() or not text2.strip():
-            return 0
-            
-        try:
-            vectorizer = TfidfVectorizer()
-            tfidf_matrix = vectorizer.fit_transform([text1, text2])
-            similarity = cosine_similarity(tfidf_matrix[0:1], tfidf_matrix[1:2])
-            return similarity[0][0]
-        except:
-            return 0
+        finally:
+            if extractor:
+                extractor.close()
 
-    def __init__(self):
-        pass
-    
-    def generate_question_paper(self, subject_id, unit_ids=None, topic_ids=None, 
-                          total_marks=100, difficulty_distribution=None):
-        """Generate a question paper based on specified criteria with ResearchNest signature and watermark."""
-        from reportlab.lib.pagesizes import A4
-        from reportlab.platypus import (
-            SimpleDocTemplate, Paragraph, Spacer, Image, 
-            PageBreak, Table, TableStyle, PageTemplate, Frame
-        )
-        from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
-        from reportlab.lib.units import inch, cm
-        from reportlab.lib import colors
-        from reportlab.pdfgen import canvas
-        from reportlab.lib.pagesizes import A4
-        from datetime import datetime
-        import os
-        import sys
+    # ------------------------------------------------------------------ #
+    def move_document(self, document, new_subject_id):
+        """File a document (and its questions) under another subject.
+
+        Unit/topic choices belong to the old subject, so all of them — manual
+        ones included — are cleared and the questions are re-matched against
+        the new subject's units. The PDF is moved to the new subject's folder.
+        Returns (assigned, total) or (0, total) if the subject has no units.
+        Caller commits.
+        """
+        import shutil
         from flask import current_app
-        from reportlab.pdfbase import pdfmetrics
-        from reportlab.pdfbase.ttfonts import TTFont
-        
-        # Define a fallback static folder path if not in app context
-        try:
-            static_folder = current_app.static_folder
-        except RuntimeError:
-            # If we're not in an app context, use a relative path
-            static_folder = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'app', 'static')
-        
-        # Register font for watermark
-        try:
-            pdfmetrics.registerFont(TTFont('Roboto-Light', 'app/static/fonts/Roboto-Light.ttf'))
-            pdfmetrics.registerFont(TTFont('Roboto-Bold', 'app/static/fonts/Roboto-Bold.ttf'))
-        except:
-            # Fallback to default font if custom font not available
-            pass
-        
-        # Default difficulty distribution
-        if not difficulty_distribution:
-            difficulty_distribution = {'easy': 0.3, 'medium': 0.5, 'hard': 0.2}
-        
-        # Get questions based on criteria
-        questions = self.select_questions(
-            subject_id, unit_ids, topic_ids, total_marks, difficulty_distribution
-        )
-        
+        from models import Subject
+        from werkzeug.utils import secure_filename
+
+        subject = Subject.query.get(new_subject_id)
+        if subject is None:
+            raise ValueError('Subject not found')
+        document.subject_id = subject.id
+
+        if document.file_path and os.path.exists(document.file_path):
+            year = os.path.basename(os.path.dirname(document.file_path))
+            dest_dir = os.path.join(os.path.abspath(current_app.config['UPLOAD_FOLDER']),
+                                    'questions', secure_filename(subject.code), year)
+            dest = os.path.join(dest_dir, os.path.basename(document.file_path))
+            if os.path.abspath(dest) != os.path.abspath(document.file_path):
+                os.makedirs(dest_dir, exist_ok=True)
+                shutil.move(document.file_path, dest)
+                document.file_path = dest
+
+        questions = list(document.questions)
+        for q in questions:
+            q.unit_id = q.topic_id = None
+            q.unit_confidence = q.topic_confidence = 0.0
+        result = self.recategorise(subject.id, questions, respect_manual=False)
+        assigned = result[0] if result else 0
+        note = (f"{assigned} assigned to a unit" if result is not None
+                else "subject has no units yet — add units, then re-categorise")
+        document.extraction_message = f"Moved to {subject.code}; {len(questions)} questions; {note}"[:255]
+        return assigned, len(questions)
+
+    # ------------------------------------------------------------------ #
+    def recategorise(self, subject_id, questions, respect_manual=True):
+        cat = QuestionCategoriser(subject_id)
+        if not cat.available:
+            return None
+        return cat.categorise(questions, respect_manual=respect_manual)
+
+    # ------------------------------------------------------------------ #
+    def select_questions(self, subject_id, unit_ids, topic_ids, total_marks,
+                         difficulty_distribution, question_ids=None):
+        """Returns (questions, info)."""
+        return QuestionSelector(subject_id, unit_ids, topic_ids).select(
+            total_marks, difficulty_distribution, question_ids=question_ids)
+
+    # ------------------------------------------------------------------ #
+    def generate_question_paper(self, subject_id, unit_ids=None, topic_ids=None,
+                                total_marks=100, difficulty_distribution=None,
+                                title=None, duration_minutes=None, question_ids=None):
+        """Build the PDF. Returns (filename, file_path, info) or None."""
+        from flask import current_app
+        from xml.sax.saxutils import escape
+        from reportlab.lib import colors
+        from reportlab.lib.pagesizes import A4
+        from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
+        from reportlab.platypus import (Image, KeepTogether, Paragraph, SimpleDocTemplate,
+                                        Spacer, Table, TableStyle)
+        from models import Subject, Unit
+
+        difficulty_distribution = difficulty_distribution or {'easy': 0.3, 'medium': 0.5, 'hard': 0.2}
+        questions, info = self.select_questions(subject_id, unit_ids, topic_ids, total_marks,
+                                                difficulty_distribution, question_ids)
         if not questions:
             return None
-        
-        # Generate PDF
-        timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
-        filename = f'ResearchNest_QuestionPaper_{timestamp}.pdf'
-        file_path = os.path.join(current_app.config['UPLOAD_FOLDER'], 'question_papers', filename)
-        
-        # Ensure directory exists
-        os.makedirs(os.path.dirname(file_path), exist_ok=True)
-        
-        # Define styles
-        styles = getSampleStyleSheet()
-        
-        # Add custom styles
-        title_style = ParagraphStyle(
-            'Title',
-            parent=styles['Heading1'],
-            fontSize=18,
-            spaceAfter=12,
-            alignment=1,  # Center aligned
-            fontName='Helvetica-Bold',
-            textColor=colors.HexColor('#2c3e50')
-        )
-        
-        subtitle_style = ParagraphStyle(
-            'Subtitle',
-            parent=styles['Heading2'],
-            fontSize=14,
-            spaceAfter=20,
-            alignment=1,
-            fontName='Helvetica',
-            textColor=colors.HexColor('#34495e')
-        )
-        
-        question_style = ParagraphStyle(
-            'Question',
-            parent=styles['Normal'],
-            fontSize=11,
-            spaceAfter=12,
-            leading=14,
-            fontName='Helvetica',
-            textColor=colors.HexColor('#2c3e50')
-        )
-        
-        instruction_style = ParagraphStyle(
-            'Instruction',
-            parent=styles['Italic'],
-            fontSize=10,
-            spaceAfter=16,
-            leading=12,
-            fontName='Helvetica-Oblique',
-            textColor=colors.HexColor('#7f8c8d')
-        )
-        
-        # Create a custom header and footer function with watermark
-        def add_header_footer(canvas, doc):
-            canvas.saveState()
-            
-            # Add watermark
-            canvas.saveState()
-            canvas.setFont('Helvetica', 60)
-            # Using a very light gray color instead of alpha transparency
-            canvas.setFillColor(colors.HexColor('#f0f0f0'))
-            canvas.translate(A4[0]/2, A4[1]/2)
-            canvas.rotate(45)
-            canvas.drawCentredString(0, 0, "RESEARCHNEST")
-            canvas.restoreState()
-            
-            # Draw header line
-            canvas.setStrokeColor(colors.HexColor('#3498db'))
-            canvas.setLineWidth(1)
-            canvas.line(50, A4[1] - 60, A4[0] - 50, A4[1] - 60)
-            
-            # Add header
-            canvas.setFont('Helvetica-Bold', 10)
-            canvas.setFillColor(colors.HexColor('#3498db'))
-            canvas.drawString(50, A4[1] - 45, "RESEARCHNEST - ACADEMIC QUESTION PAPER")
-            
-            # Add page number
-            page_num = canvas.getPageNumber()
-            canvas.drawRightString(A4[0] - 50, A4[1] - 45, f"Page {page_num}")
-            
-            # Draw footer line
-            canvas.setStrokeColor(colors.HexColor('#e74c3c'))
-            canvas.setLineWidth(0.5)
-            canvas.line(50, 50, A4[0] - 50, 50)
-            
-            # Add footer text
-            canvas.setFont('Helvetica', 8)
-            canvas.setFillColor(colors.HexColor('#7f8c8d'))
-            
-            # Left side - Copyright notice
-            current_year = datetime.now().year
-            text = f"© {current_year} ResearchNest. All rights reserved."
-            canvas.drawString(50, 35, text)
-            
-            # Right side - Generation timestamp
-            text = f"Generated on: {datetime.now().strftime('%Y-%m-%d %H:%M')}"
-            text_width = canvas.stringWidth(text, 'Helvetica', 8)
-            canvas.drawString(A4[0] - 50 - text_width, 35, text)
-            
-            # Add ResearchNest logo or text fallback
-            logo_path = os.path.join(static_folder, 'img', 'researchnest-logo.png')
-            logo_found = False
-            
-            # Try to load the logo if it exists
-            if os.path.exists(logo_path):
-                try:
-                    logo = Image(logo_path, width=2*cm, height=0.7*cm)
-                    logo.drawOn(canvas, (A4[0] - 2*cm)/2, 35)  # Center the logo
-                    logo_found = True
-                except Exception as e:
-                    app.logger.warning(f"Could not add logo: {str(e)}")
-            
-            # If logo not found or failed to load, use text fallback
-            if not logo_found:
-                try:
-                    canvas.setFont('Helvetica-Bold', 12)
-                    canvas.setFillColor(colors.HexColor('#3498db'))
-                    text = "RESEARCHNEST"
-                    text_width = canvas.stringWidth(text, 'Helvetica-Bold', 12)
-                    canvas.drawString((A4[0] - text_width)/2, 35, text)
-                except Exception as e:
-                    app.logger.warning(f"Could not add text fallback: {str(e)}")
-            
-            canvas.restoreState()
-        
-        # Get subject information for document metadata
-        subject_name = 'General'
-        try:
-            subject = Subject.query.get(subject_id)
-            if subject:
-                subject_name = subject.name
-        except Exception as e:
-            app.logger.warning(f"Could not load subject: {str(e)}")
-        
-        # Create document with custom header and footer
-        doc = SimpleDocTemplate(
-            file_path,
-            pagesize=A4,
-            rightMargin=50,
-            leftMargin=50,
-            topMargin=80,  # More space for header
-            bottomMargin=70,  # More space for footer
-            title=f"ResearchNest Question Paper - {timestamp}",
-            author="ResearchNest Platform",
-            subject=f"Generated Question Paper - {subject_name}",
-            creator="ResearchNest Platform",
-            producer="ResearchNest"
-        )
-        
-        # Override build method to include header and footer on all pages
-        def build_with_watermark(story, **kwargs):
-            return SimpleDocTemplate.build(
-                doc, 
-                story, 
-                onFirstPage=add_header_footer, 
-                onLaterPages=add_header_footer, 
-                **kwargs
-            )
-            
-        doc.build = build_with_watermark
-        
-        # Start building the document
-        story = []
-        
-        # Add title and subtitle
-        story.append(Paragraph("RESEARCHNEST", title_style))
-        story.append(Paragraph("Question Paper", subtitle_style))
-        
-        # Add a decorative line
-        story.append(Spacer(1, 12))
-        story.append(Paragraph("<b><font color='#e74c3c'>" + "•"*50 + "</font></b>", styles['Normal']))
-        story.append(Spacer(1, 20))
-        
-        # Add paper metadata in a table for better organization
+
         subject = Subject.query.get(subject_id)
-        meta_data = []
-        
-        if subject:
-            meta_data.append(['Subject', subject.name])
-            
-            # Add units if specified
-            if unit_ids:
-                units = Unit.query.filter(Unit.id.in_(unit_ids)).all()
-                if units:
-                    unit_names = ", ".join([unit.name for unit in units])
-                    meta_data.append(['Unit(s)', unit_names])
-            
-            # Add topics if specified
-            if topic_ids:
-                topics = Topic.query.filter(Topic.id.in_(topic_ids)).all()
-                if topics:
-                    topic_names = ", ".join([topic.name for topic in topics])
-                    meta_data.append(['Topic(s)', topic_names])
-        
-        # Add paper details
-        meta_data.extend([
-            ['Total Marks', str(total_marks)],
-            ['Time Allowed', '3 hours'],
-        ])
-        
-        # Add difficulty distribution if available
-        if difficulty_distribution:
-            easy_pct = int(difficulty_distribution['easy'] * 100)
-            medium_pct = int(difficulty_distribution['medium'] * 100)
-            hard_pct = int(difficulty_distribution['hard'] * 100)
-            difficulty_text = f"Easy: {easy_pct}%, Medium: {medium_pct}%, Hard: {hard_pct}%"
-            meta_data.append(['Difficulty', difficulty_text])
-        
-        # Create table for metadata with styling
-        meta_table = Table(meta_data, colWidths=[150, 350])
-        meta_table.setStyle(TableStyle([
-            ('FONTNAME', (0, 0), (-1, -1), 'Helvetica'),
-            ('FONTSIZE', (0, 0), (-1, -1), 10),
-            ('BOTTOMPADDING', (0, 0), (-1, -1), 8),
-            ('TOPPADDING', (0, 0), (-1, -1), 8),
-            ('BACKGROUND', (0, 0), (0, -1), colors.HexColor('#f8f9fa')),  # Light gray for header column
-            ('TEXTCOLOR', (0, 0), (0, -1), colors.HexColor('#6c757d')),  # Dark gray text for header
-            ('FONTNAME', (0, 0), (0, -1), 'Helvetica-Bold'),  # Bold for header column
-            ('ALIGN', (0, 0), (0, -1), 'LEFT'),
-            ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
-            ('GRID', (0, 0), (-1, -1), 1, colors.HexColor('#dee2e6')),  # Light border
-            ('LEFTPADDING', (0, 0), (0, -1), 0),
-            ('RIGHTPADDING', (1, 0), (1, -1), 0),
-        ]))
-        
-        story.append(meta_table)
-        story.append(Spacer(1, 30))
-        
-        # Add instructions with better formatting
-        instructions = [
-            "<b>GENERAL INSTRUCTIONS:</b>",
-            "1. All questions are compulsory.",
-            "2. Write your answers clearly and legibly.",
-            "3. Figures to the right indicate full marks.",
-            "4. Assume suitable data if necessary.",
-            "5. Use of non-programmable scientific calculator is allowed.",
-            "6. Draw neat diagrams wherever necessary.",
-            f"7. Total time: 3 hours | Total marks: {total_marks}"
-        ]
-        
-        instruction_paragraphs = []
-        for line in instructions:
-            if line.startswith("<b>"):
-                instruction_paragraphs.append(Paragraph(f"<b>{line[3:-4].upper()}</b>", instruction_style))
-            else:
-                instruction_paragraphs.append(Paragraph(line, instruction_style))
-        
-        story.extend(instruction_paragraphs)
-        story.append(PageBreak())  # Start questions on a new page
-        
-        # Add questions section header
-        story.append(Paragraph("<b>SECTION - A</b> (Answer All Questions)", styles['Heading2']))
-        story.append(Spacer(1, 20))
-        
-        # Questions
-        for i, question in enumerate(questions, 1):
-            # Create a styled question number and text
-            question_text = f"<b>Q.{i}</b> {question.question_text} <font color='#7f8c8d'><i>[{question.marks} Mark{'s' if question.marks > 1 else ''}]</i></font>"
-            
-            # Add the question to the story
-            story.append(Paragraph(question_text, question_style))
-            
-            # Add space for answer if needed
-            story.append(Spacer(1, 10))
-            
-            # Add images if present
-            if question.has_image and question.image_paths:
+        paper_marks = sum(q.marks for q in questions)
+        filename = f"QuestionPaper_{datetime.now().strftime('%Y%m%d_%H%M%S_%f')}.pdf"
+        out_dir = os.path.join(current_app.config['UPLOAD_FOLDER'], 'question_papers')
+        os.makedirs(out_dir, exist_ok=True)
+        file_path = os.path.join(out_dir, filename)
+
+        styles = getSampleStyleSheet()
+        title_style = ParagraphStyle('QTitle', parent=styles['Heading1'], fontSize=17,
+                                     alignment=1, spaceAfter=4)
+        sub_style = ParagraphStyle('QSub', parent=styles['Heading3'], alignment=1,
+                                   textColor=colors.HexColor('#555555'), spaceAfter=10)
+        unit_style = ParagraphStyle('QUnit', parent=styles['Heading3'], spaceBefore=10,
+                                    textColor=colors.HexColor('#2c3e50'))
+        q_style = ParagraphStyle('QBody', parent=styles['Normal'], fontSize=11, leading=15)
+        m_style = ParagraphStyle('QMarks', parent=q_style, alignment=2,
+                                 textColor=colors.HexColor('#555555'))
+
+        logo = os.path.join(current_app.static_folder, 'img', 'researchnest-logo.png')
+
+        def _header_footer(canvas, doc):
+            canvas.saveState()
+            canvas.setFont('Helvetica-Bold', 9)
+            canvas.setFillColor(colors.HexColor('#3498db'))
+            canvas.drawString(50, A4[1] - 40, subject.name if subject else "ResearchNest")
+            canvas.drawRightString(A4[0] - 50, A4[1] - 40, f"Page {canvas.getPageNumber()}")
+            canvas.setStrokeColor(colors.HexColor('#3498db'))
+            canvas.line(50, A4[1] - 48, A4[0] - 50, A4[1] - 48)
+            if os.path.exists(logo):
                 try:
-                    image_paths = json.loads(question.image_paths)
-                    for img_path in image_paths:
-                        if os.path.exists(img_path):
-                            # Try to get image dimensions and maintain aspect ratio
-                            try:
-                                from PIL import Image as PILImage
-                                with PILImage.open(img_path) as img:
-                                    width, height = img.size
-                                    aspect_ratio = width / height
-                                    max_width = 4.5 * inch
-                                    display_width = min(max_width, width / 2)
-                                    display_height = display_width / aspect_ratio
-                                    
-                                    # Ensure the image isn't too tall
-                                    if display_height > 6 * inch:
-                                        display_height = 6 * inch
-                                        display_width = display_height * aspect_ratio
-                                    
-                                    img = Image(img_path, width=display_width, height=display_height)
-                                    story.append(img)
-                            except Exception as e:
-                                app.logger.warning(f"Could not resize image: {str(e)}")
-                                img = Image(img_path, width=4*inch, height=3*inch)
-                                story.append(img)
-                            
-                            story.append(Spacer(1, 10))
-                except Exception as e:
-                    app.logger.warning(f"Error processing image: {str(e)}")
-            
-            # Add space between questions
-            story.append(Spacer(1, 20))
-            
-            # Add page break every 3 questions to prevent crowding
-            if i % 3 == 0 and i < len(questions):
-                story.append(PageBreak())
-                story.append(Spacer(1, 20))
-        
-        # Build PDF
-        doc.build(story)
-        
-        return filename, file_path
-    def select_questions(self, subject_id, unit_ids, topic_ids, total_marks, difficulty_distribution):
-        """Select questions based on criteria."""
-        from flask import current_app
-        from sqlalchemy import or_
-        
-        # Start building the query
-        query = Question.query.join(QuestionDocument).filter(
-            QuestionDocument.subject_id == subject_id,
-            QuestionDocument.status == 'approved',
-            Question.marks > 0  # Only include questions with positive marks
-        )
-        
-        # Add unit filter if specified
+                    canvas.drawImage(logo, A4[0] / 2 - 28, 22, width=56, height=20,
+                                     preserveAspectRatio=True, mask='auto')
+                except Exception:
+                    pass
+            canvas.setFont('Helvetica', 8)
+            canvas.setFillColor(colors.grey)
+            canvas.drawString(50, 30, "ResearchNest Question Bank")
+            canvas.drawRightString(A4[0] - 50, 30, datetime.now().strftime('%Y-%m-%d'))
+            canvas.restoreState()
+
+        doc = SimpleDocTemplate(file_path, pagesize=A4, topMargin=70, bottomMargin=60,
+                                leftMargin=50, rightMargin=50, title=title or 'Question Paper')
+        story = [Paragraph(escape(title or 'Question Paper'), title_style)]
+        if subject:
+            story.append(Paragraph(escape(f"{subject.code} – {subject.name}"), sub_style))
+
+        dur = duration_minutes or 180
+        meta = [['Total Marks', str(paper_marks), 'Time Allowed',
+                 f"{dur // 60} h {dur % 60:02d} min" if dur % 60 else f"{dur // 60} hours"]]
         if unit_ids:
-            query = query.filter(Question.unit_id.in_(unit_ids))
-        
-        # Add topic filter if specified
-        if topic_ids:
-            query = query.filter(Question.topic_id.in_(topic_ids))
-        
-        # Get all matching questions
-        all_questions = query.all()
-        
-        if not all_questions:
-            current_app.logger.warning(f"No questions found for subject_id={subject_id}, "
-                                     f"unit_ids={unit_ids}, topic_ids={topic_ids}")
-            return []
-        
-        # Log question counts for debugging
-        current_app.logger.info(f"Found {len(all_questions)} questions matching the criteria")
-        
-        # Group by difficulty
-        questions_by_difficulty = {
-            'easy': [q for q in all_questions if q.difficulty_level.lower() == 'easy'],
-            'medium': [q for q in all_questions if q.difficulty_level.lower() == 'medium'],
-            'hard': [q for q in all_questions if q.difficulty_level.lower() == 'hard']
-        }
-        
-        # Log difficulty distribution for debugging
-        for difficulty, questions in questions_by_difficulty.items():
-            current_app.logger.info(f"Found {len(questions)} {difficulty} questions")
-        
-        selected_questions = []
-        remaining_marks = total_marks
-        
-        # Sort each difficulty group by marks (ascending) to better fit the target marks
-        for difficulty in questions_by_difficulty:
-            questions_by_difficulty[difficulty].sort(key=lambda x: x.marks)
-        
-        # Select questions based on difficulty distribution
-        for difficulty, percentage in difficulty_distribution.items():
-            if percentage <= 0:
-                continue
-                
-            target_marks = int(total_marks * percentage)
-            available_questions = questions_by_difficulty.get(difficulty, [])
-            
-            if not available_questions:
-                current_app.logger.warning(f"No {difficulty} questions available for selection")
-                continue
-                
-            current_marks = 0
-            
-            # Try to find questions that match the target marks
-            for question in available_questions:
-                if (current_marks + question.marks <= target_marks and 
-                    remaining_marks >= question.marks):
-                    selected_questions.append(question)
-                    current_marks += question.marks
-                    remaining_marks -= question.marks
-                
-                # If we've reached or exceeded target marks, move to next difficulty
-                if current_marks >= target_marks or remaining_marks <= 0:
-                    break
-            
-            current_app.logger.info(f"Selected {current_marks}/{target_marks} marks of {difficulty} questions")
-        
-        # If we couldn't find enough questions, try to fill the remaining marks with any available questions
-        if remaining_marks > 0 and len(selected_questions) < len(all_questions):
-            current_app.logger.info(f"Trying to fill remaining {remaining_marks} marks with any suitable questions")
-            
-            # Get all questions not yet selected, sorted by marks (ascending)
-            remaining_questions = [q for q in all_questions if q not in selected_questions]
-            remaining_questions.sort(key=lambda x: x.marks)
-            
-            for question in remaining_questions:
-                if question.marks <= remaining_marks:
-                    selected_questions.append(question)
-                    remaining_marks -= question.marks
-                    
-                    if remaining_marks <= 0:
-                        break
-        
-        # Log final selection
-        if selected_questions:
-            total_selected_marks = sum(q.marks for q in selected_questions)
-            current_app.logger.info(f"Selected {len(selected_questions)} questions with {total_selected_marks} total marks")
-            return selected_questions
-        
-        current_app.logger.warning("No questions could be selected with the given criteria")
+            names = ', '.join(u.name for u in Unit.query.filter(Unit.id.in_(unit_ids))
+                              .order_by(Unit.order_index).all())
+            meta.append(['Units', Paragraph(escape(names), q_style), '', ''])
+        tbl = Table(meta, colWidths=[85, 180, 85, 145])
+        tbl.setStyle(TableStyle([
+            ('FONTNAME', (0, 0), (0, -1), 'Helvetica-Bold'),
+            ('FONTNAME', (2, 0), (2, 0), 'Helvetica-Bold'),
+            ('FONTSIZE', (0, 0), (-1, -1), 10),
+            ('GRID', (0, 0), (-1, -1), 0.5, colors.HexColor('#dee2e6')),
+            ('SPAN', (1, 1), (3, 1)) if unit_ids else ('FONTSIZE', (0, 0), (0, 0), 10),
+            ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
+        ]))
+        story += [tbl, Spacer(1, 12),
+                  Paragraph("<b>Instructions:</b> Answer <b>all</b> questions. "
+                            "The marks for each question are shown in brackets.", styles['Italic']),
+                  Spacer(1, 14)]
+
+        current_unit = object()
+        for idx, q in enumerate(questions, 1):
+            if unit_ids and len(unit_ids) > 1 and q.unit_id != current_unit:
+                current_unit = q.unit_id
+                story.append(Paragraph(escape(q.unit.name if q.unit else 'General'), unit_style))
+            body = escape(q.question_text).replace('\n', '<br/>')
+            row = Table([[Paragraph(f"<b>Q{idx}.</b> {body}", q_style),
+                          Paragraph(f"[{q.marks}]", m_style)]], colWidths=[445, 50])
+            row.setStyle(TableStyle([('VALIGN', (0, 0), (-1, -1), 'TOP'),
+                                     ('LEFTPADDING', (0, 0), (-1, -1), 0)]))
+            block = [row]
+            for img_path in _image_list(q.image_paths):
+                if os.path.exists(img_path):
+                    try:
+                        block.append(Image(img_path, width=240, height=160, kind='proportional'))
+                    except Exception:
+                        pass
+            block.append(Spacer(1, 12))
+            story.append(KeepTogether(block))
+
+        doc.build(story, onFirstPage=_header_footer, onLaterPages=_header_footer)
+        return filename, file_path, info
+
+
+def _image_list(raw):
+    if not raw:
         return []
+    try:
+        val = json.loads(raw)
+        return val if isinstance(val, list) else [str(val)]
+    except (TypeError, ValueError):
+        return [raw]

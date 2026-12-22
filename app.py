@@ -262,3 +262,10 @@ from auth import *  # noqa: E402, F403
 
 with app.app_context():
     initialize_database()
+    # Patch columns that create_all() can't add to existing SQLite tables
+    if app.config['SQLALCHEMY_DATABASE_URI'].startswith('sqlite:///'):
+        try:
+            from run_migrations import migrate as _repair_schema
+            _repair_schema(app.config['SQLALCHEMY_DATABASE_URI'][len('sqlite:///'):], verbose=False)
+        except Exception as _e:
+            logging.error(f"Schema repair failed: {_e}")

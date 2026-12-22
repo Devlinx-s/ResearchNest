@@ -121,8 +121,8 @@ document.addEventListener('DOMContentLoaded', function() {
         status: document.getElementById('sidebarStatus')
     };
     
-    // Document ID from template
-    const documentId = '{{ document.id }}';
+    // Document ID - should be provided globally (e.g., in the template)
+    const documentId = window.extractionDocumentId || '';
     const startTime = new Date();
     let checkInterval;
     let socket;

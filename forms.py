@@ -1,7 +1,7 @@
 from datetime import datetime
 from flask_wtf import FlaskForm
 from flask_wtf.file import FileField, FileRequired, FileAllowed
-from wtforms import StringField, TextAreaField, SelectField, IntegerField, SubmitField, PasswordField, SelectMultipleField, BooleanField
+from wtforms import HiddenField, StringField, TextAreaField, SelectField, IntegerField, SubmitField, PasswordField, SelectMultipleField, BooleanField
 from wtforms.validators import DataRequired, Length, Email, NumberRange, EqualTo
 from models import Department, Subject, Unit, Topic, QuestionDocument
 
@@ -128,6 +128,7 @@ class GenerateQuestionPaperForm(FlaskForm):
     medium_percentage = IntegerField('Medium Questions (%)', validators=[NumberRange(min=0, max=100)], default=50)
     hard_percentage = IntegerField('Hard Questions (%)', validators=[NumberRange(min=0, max=100)], default=20)
     
+    question_ids = HiddenField()  # filled by Preview so the PDF matches what was previewed
     submit = SubmitField('Generate Question Paper')
     
     def __init__(self, *args, **kwargs):

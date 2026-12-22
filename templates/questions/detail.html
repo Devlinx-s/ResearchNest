@@ -16,6 +16,54 @@
         </div>
     </div>
 
+    {% if can_edit %}
+    <div class="d-flex flex-wrap gap-2 mb-3">
+        <form method="POST" action="{{ url_for('recategorize_question_document', document_id=document.id) }}">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+            <button class="btn btn-outline-success btn-sm" {% if not units %}disabled title="Add units for this subject first"{% endif %}>
+                <i data-feather="tag" class="me-1"></i>Re-categorise into units
+            </button>
+        </form>
+        <form method="POST" action="{{ url_for('reextract_question_document', document_id=document.id) }}"
+              onsubmit="return confirm('Delete this document\'s current questions (including manual edits) and extract them again?');">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+            <button class="btn btn-outline-warning btn-sm"><i data-feather="refresh-cw" class="me-1"></i>Re-extract questions</button>
+        </form>
+        <form method="POST" action="{{ url_for('move_question_document', document_id=document.id) }}" class="d-flex gap-1"
+              onsubmit="return confirm('Move this document to the chosen subject? Its unit/topic assignments (including manual ones) will be redone for the new subject.');">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+            <select name="subject_id" class="form-select form-select-sm" style="width:auto" aria-label="Move to subject">
+                {% for s in subjects if s.id != document.subject_id %}
+                <option value="{{ s.id }}">{{ s.code }} – {{ s.name }}</option>
+                {% endfor %}
+            </select>
+            <button class="btn btn-outline-primary btn-sm text-nowrap"><i data-feather="corner-up-right" class="me-1"></i>Move</button>
+        </form>
+        <form method="POST" action="{{ url_for('delete_question_document', document_id=document.id) }}"
+              onsubmit="return confirm('Delete this document and all of its questions?');">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+            <button class="btn btn-outline-danger btn-sm"><i data-feather="trash-2" class="me-1"></i>Delete document</button>
+        </form>
+    </div>
+    {% endif %}
+
+    {% if document.extraction_status == 'completed' %}
+        {% if not units %}
+        <div class="alert alert-warning">
+            <strong>{{ document.subject.name }} has no units yet</strong>, so these questions can't be sorted by unit.
+            {% if current_user.is_admin %}<a href="{{ url_for('manage_units') }}">Add units</a> (and topics, which improve matching),
+            then click <em>Re-categorise into units</em>.{% else %}Ask an administrator to add units for this subject.{% endif %}
+        </div>
+        {% elif uncategorised %}
+        <div class="alert alert-info">
+            {{ uncategorised }} question{{ 's' if uncategorised != 1 }} didn't match any unit automatically.
+            Pick a unit for them below{% if current_user.is_admin %}, or give units and topics better descriptions
+            (<a href="{{ url_for('manage_units') }}">units</a>, <a href="{{ url_for('manage_topics') }}">topics</a>)
+            and re-categorise{% endif %}.
+        </div>
+        {% endif %}
+    {% endif %}
+
     <!-- Document Information -->
     <div class="row mb-4">
         <div class="col-md-8">
@@ -48,13 +96,17 @@
                     {% if document.extraction_status == 'completed' %}
                         <i data-feather="check-circle" class="text-success display-4 mb-2"></i>
                         <p class="text-success mb-1">Processing Complete</p>
-                        <p class="mb-0"><strong>{{ document.total_questions }}</strong> questions extracted</p>
-                    {% elif document.extraction_status == 'extracting' %}
+                        <p class="mb-1"><strong>{{ questions|length }}</strong> questions ·
+                           <strong>{{ questions|sum(attribute='marks') }}</strong> marks</p>
+                        {% if document.extraction_message %}<p class="small text-muted mb-0">{{ document.extraction_message }}</p>{% endif %}
+                    {% elif document.extraction_status in ('pending', 'processing', 'extracting', 'saving') %}
                         <div class="spinner-border text-warning mb-3" role="status"></div>
-                        <p class="text-warning mb-0">Processing questions...</p>
+                        <p class="text-warning mb-0">Processing questions...
+                           <a href="{{ url_for('question_extraction_status', document_id=document.id) }}">view progress</a></p>
                     {% elif document.extraction_status == 'failed' %}
                         <i data-feather="x-circle" class="text-danger display-4 mb-2"></i>
-                        <p class="text-danger mb-0">Processing failed</p>
+                        <p class="text-danger mb-1">Processing failed</p>
+                        <p class="small text-muted mb-0">{{ document.extraction_message }}</p>
                     {% else %}
                         <i data-feather="clock" class="text-muted display-4 mb-2"></i>
                         <p class="text-muted mb-0">Pending processing</p>
@@ -74,50 +126,71 @@
                 <button class="btn btn-outline-success" onclick="filterQuestions('easy')">Easy</button>
                 <button class="btn btn-outline-warning" onclick="filterQuestions('medium')">Medium</button>
                 <button class="btn btn-outline-danger" onclick="filterQuestions('hard')">Hard</button>
+                {% if units %}<button class="btn btn-outline-dark" onclick="filterQuestions('nounit')">No unit</button>{% endif %}
             </div>
         </div>
         <div class="card-body">
             {% for question in questions %}
-            <div class="question-item mb-4 p-3 border rounded" data-difficulty="{{ question.difficulty_level }}">
+            <div class="question-item mb-3 p-3 border rounded" data-difficulty="{{ question.difficulty_level }}"
+                 data-unit="{{ question.unit_id or '' }}" data-qid="{{ question.id }}">
                 <div class="d-flex justify-content-between align-items-start mb-2">
                     <div>
-                        <span class="badge bg-primary me-2">Q{{ question.question_number }}</span>
-                        <span class="badge bg-info me-2">Page {{ question.page_number }}</span>
-                        <span class="badge bg-{{ 'success' if question.difficulty_level == 'easy' else 'warning' if question.difficulty_level == 'medium' else 'danger' }}">
-                            {{ question.difficulty_level.title() }}
-                        </span>
-                        <span class="badge bg-secondary">{{ question.marks }} marks</span>
-                        {% if question.has_image %}
-                            <span class="badge bg-info">Images</span>
-                        {% endif %}
-                        {% if question.has_formula %}
-                            <span class="badge bg-warning">Formula</span>
+                        <span class="badge bg-primary me-1">Q{{ question.question_number }}</span>
+                        {% if question.section %}<span class="badge bg-light text-dark border me-1">{{ question.section }}</span>{% endif %}
+                        <span class="badge bg-info me-1">Page {{ question.page_number }}</span>
+                        <span class="badge bg-secondary me-1">{{ question.question_type }}</span>
+                        {% if question.has_table %}<span class="badge bg-light text-dark border">Table</span>{% endif %}
+                        {% if question.has_image %}<span class="badge bg-light text-dark border">Diagram</span>{% endif %}
+                    </div>
+                    <span class="badge bg-{{ 'success' if question.difficulty_level == 'easy' else 'warning' if question.difficulty_level == 'medium' else 'danger' }} diff-badge">
+                        {{ (question.difficulty_level or 'medium').title() }}</span>
+                </div>
+
+                <div class="question-text" style="white-space: pre-line">{{ question.question_text }}</div>
+
+                {% if can_edit %}
+                <div class="row g-2 mt-2 align-items-center small">
+                    <div class="col-md-4">
+                        <select class="form-select form-select-sm q-unit" {% if not units %}disabled{% endif %}>
+                            <option value="">— No unit —</option>
+                            {% for u in units %}
+                            <option value="{{ u.id }}" {% if u.id == question.unit_id %}selected{% endif %}>{{ u.name }}</option>
+                            {% endfor %}
+                        </select>
+                    </div>
+                    <div class="col-md-3">
+                        <select class="form-select form-select-sm q-topic" {% if not question.unit_id %}disabled{% endif %}>
+                            <option value="">— No topic —</option>
+                            {% for t in topics %}
+                            <option value="{{ t.id }}" data-unit="{{ t.unit_id }}" {% if t.id == question.topic_id %}selected{% endif %}
+                                    {% if t.unit_id != question.unit_id %}hidden{% endif %}>{{ t.name }}</option>
+                            {% endfor %}
+                        </select>
+                    </div>
+                    <div class="col-md-2">
+                        <div class="input-group input-group-sm">
+                            <input type="number" min="1" max="100" class="form-control q-marks" value="{{ question.marks }}">
+                            <span class="input-group-text">marks</span>
+                        </div>
+                    </div>
+                    <div class="col-md-2">
+                        <select class="form-select form-select-sm q-diff">
+                            {% for d in ['easy', 'medium', 'hard'] %}
+                            <option value="{{ d }}" {% if d == question.difficulty_level %}selected{% endif %}>{{ d.title() }}</option>
+                            {% endfor %}
+                        </select>
+                    </div>
+                    <div class="col-md-1 text-muted q-status">
+                        {% if question.unit_id %}
+                            {% if (question.unit_confidence or 0) >= 1 %}manual{% else %}auto {{ (question.unit_confidence * 100)|round|int }}%{% endif %}
                         {% endif %}
                     </div>
                 </div>
-                
-                <div class="question-text">
-                    {{ question.question_text }}
-                </div>
-                
-                {% if question.unit or question.topic %}
-                <div class="mt-2">
-                    {% if question.unit %}
-                        <small class="text-muted">
-                            <i data-feather="folder" class="me-1"></i>Unit: {{ question.unit.name }}
-                            {% if question.unit_confidence %}
-                                ({{ (question.unit_confidence * 100)|round }}% confidence)
-                            {% endif %}
-                        </small>
-                    {% endif %}
-                    {% if question.topic %}
-                        <br><small class="text-muted">
-                            <i data-feather="tag" class="me-1"></i>Topic: {{ question.topic.name }}
-                            {% if question.topic_confidence %}
-                                ({{ (question.topic_confidence * 100)|round }}% confidence)
-                            {% endif %}
-                        </small>
-                    {% endif %}
+                {% else %}
+                <div class="mt-2 small text-muted">
+                    <span class="badge bg-secondary">{{ question.marks }} marks</span>
+                    {% if question.unit %}Unit: {{ question.unit.name }}{% else %}No unit{% endif %}
+                    {% if question.topic %} · Topic: {{ question.topic.name }}{% endif %}
                 </div>
                 {% endif %}
             </div>
@@ -148,19 +221,62 @@ function filterQuestions(difficulty) {
     // Reset button states
     buttons.forEach(btn => {
         btn.classList.remove('active');
-        if (btn.textContent.toLowerCase() === difficulty) {
+        if (btn.getAttribute('onclick') === `filterQuestions('${difficulty}')`) {
             btn.classList.add('active');
         }
     });
     
     questions.forEach(question => {
-        if (difficulty === 'all' || question.dataset.difficulty === difficulty) {
+        const show = difficulty === 'all' ||
+            (difficulty === 'nounit' ? !question.dataset.unit : question.dataset.difficulty === difficulty);
+        if (show) {
             question.style.display = 'block';
         } else {
             question.style.display = 'none';
         }
     });
 }
+
+// Inline editing: save unit / topic / marks / difficulty as soon as they change
+async function saveQuestion(card, payload) {
+    const status = card.querySelector('.q-status');
+    status.textContent = 'saving…';
+    try {
+        const res = await fetch(`/api/questions/${card.dataset.qid}/assign`, {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json', 'X-CSRFToken': '{{ csrf_token() }}',
+                      'X-Requested-With': 'XMLHttpRequest'},
+            body: JSON.stringify(payload),
+            credentials: 'same-origin',
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || res.statusText);
+        card.dataset.unit = data.unit_id || '';
+        card.dataset.difficulty = data.difficulty_level;
+        const badge = card.querySelector('.diff-badge');
+        badge.textContent = data.difficulty_level[0].toUpperCase() + data.difficulty_level.slice(1);
+        badge.className = 'badge diff-badge bg-' + ({easy: 'success', medium: 'warning', hard: 'danger'})[data.difficulty_level];
+        status.textContent = data.unit_id ? 'manual ✓' : 'saved ✓';
+    } catch (e) {
+        status.textContent = '';
+        alert('Could not save: ' + e.message);
+    }
+}
+
+document.querySelectorAll('.question-item').forEach(card => {
+    const unitSel = card.querySelector('.q-unit');
+    if (!unitSel) return;
+    const topicSel = card.querySelector('.q-topic');
+    unitSel.addEventListener('change', () => {
+        topicSel.value = '';
+        topicSel.disabled = !unitSel.value;
+        topicSel.querySelectorAll('option[data-unit]').forEach(o => { o.hidden = o.dataset.unit !== unitSel.value; });
+        saveQuestion(card, {unit_id: unitSel.value || null});
+    });
+    topicSel.addEventListener('change', () => saveQuestion(card, {topic_id: topicSel.value || null}));
+    card.querySelector('.q-marks').addEventListener('change', e => saveQuestion(card, {marks: e.target.value}));
+    card.querySelector('.q-diff').addEventListener('change', e => saveQuestion(card, {difficulty_level: e.target.value}));
+});
 
 // Set initial active state
 document.addEventListener('DOMContentLoaded', function() {
