@@ -50,9 +50,18 @@
                         <small class="text-muted">
                             {{ paper.generated_at.strftime('%Y-%m-%d') }}
                         </small>
-                        <a href="{{ url_for('download_generated_paper', id=paper.id) }}" class="btn btn-primary btn-sm">
-                            <i data-feather="download" class="me-1"></i>Download
-                        </a>
+                        <div class="d-flex gap-1">
+                            <a href="{{ url_for('download_generated_paper', id=paper.id) }}" class="btn btn-primary btn-sm">
+                                <i data-feather="download" class="feather-sm me-1"></i>Download
+                            </a>
+                            <form method="POST" action="{{ url_for('delete_generated_paper', id=paper.id) }}" class="d-inline"
+                                  onsubmit="return confirm('Delete this generated paper? This cannot be undone.');">
+                                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                                <button type="submit" class="btn btn-outline-danger btn-sm" title="Delete paper" aria-label="Delete paper">
+                                    <i data-feather="trash-2" class="feather-sm"></i>
+                                </button>
+                            </form>
+                        </div>
                     </div>
                 </div>
             </div>

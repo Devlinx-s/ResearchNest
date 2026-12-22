@@ -976,6 +976,26 @@ def download_generated_paper(id):
         return redirect(url_for('my_generated_papers'))
 
 
+@app.route('/generated-papers/<int:id>/delete', methods=['POST'])
+@require_login
+def delete_generated_paper(id):
+    paper = GeneratedQuestionPaper.query.get_or_404(id)
+    if not (current_user.is_admin or paper.generated_by == current_user.id) or not _csrf_ok():
+        flash('Not allowed.', 'error')
+        return redirect(url_for('my_generated_papers'))
+    path, title = paper.file_path, paper.title
+    db.session.delete(paper)
+    db.session.commit()
+    root = os.path.realpath(app.config['UPLOAD_FOLDER'])
+    try:
+        if path and os.path.realpath(path).startswith(root + os.sep) and os.path.isfile(path):
+            os.remove(path)
+    except OSError:
+        pass
+    flash(f'Deleted "{title}".', 'success')
+    return redirect(url_for('my_generated_papers'))
+
+
 @app.route('/my-generated-papers')
 @require_login
 def my_generated_papers():

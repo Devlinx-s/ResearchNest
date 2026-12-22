@@ -1346,51 +1346,68 @@ class QuestionExtractor:
         def fig_flow(path):
             return _pdf_figure(path, Image, max_w=C_LBL + C_TXT - 6, max_h=240)
 
-        def q_table(g):
-            rows, cmds = [], [('VALIGN', (0, 0), (-1, -1), 'TOP'),
-                              ('LEFTPADDING', (0, 0), (-1, -1), 0),
-                              ('RIGHTPADDING', (0, 0), (-1, -1), 0),
-                              ('TOPPADDING', (0, 0), (-1, -1), 0),
-                              ('BOTTOMPADDING', (0, 0), (-1, -1), 5)]
+        def q_chunks(g):
+            """A question as part-sized tables: the stem travels with part (a), the
+            total with the last part, so a long question can break between parts."""
+            base = [('VALIGN', (0, 0), (-1, -1), 'TOP'),
+                    ('LEFTPADDING', (0, 0), (-1, -1), 0), ('RIGHTPADDING', (0, 0), (-1, -1), 0),
+                    ('TOPPADDING', (0, 0), (-1, -1), 0), ('BOTTOMPADDING', (0, 0), (-1, -1), 5)]
+            chunks = []
+            cur = {'rows': [], 'cmds': []}
 
-            def span_row(cell):
-                rows.append(['', cell, '', ''])
-                cmds.append(('SPAN', (1, len(rows) - 1), (2, len(rows) - 1)))
+            def add(row, span=None):
+                cur['rows'].append(row)
+                if span:
+                    r = len(cur['rows']) - 1
+                    cur['cmds'].append(('SPAN', (span[0], r), (span[1], r)))
 
-            parts = g['parts']
-            items = g['items']
-            single = len(parts) == 1
+            def close():
+                if cur['rows']:
+                    t = Table(cur['rows'], colWidths=[C_NUM, C_LBL, C_TXT, C_MRK])
+                    t.setStyle(TableStyle(base + cur['cmds']))
+                    chunks.append(t)
+                cur['rows'], cur['cmds'] = [], []
 
-            def figs_rows(figs, in_part):
-                for f in figs:
+            def figs(fs, in_part):
+                for f in fs:
                     fl = fig_flow(f['path'])
                     if fl is not None:
                         if in_part:
-                            rows.append(['', '', fl, ''])
+                            add(['', '', fl, ''])
                         else:
-                            span_row(fl)
+                            add(['', fl, '', ''], (1, 2))
+
+            def mark(m):
+                return P(f"[{m}]", st_mrk) if m else ''
+
+            single = len(g['parts']) == 1
+            first = [True]
+
+            def num():
+                if first[0]:
+                    first[0] = False
+                    return P(str(g['number']), st_num)
+                return ''
 
             if g['stem']:
-                rows.append([P(str(g['number']), st_num), P(g['stem'], st_txt), '', ''])
-                cmds.append(('SPAN', (1, 0), (2, 0)))
-            figs_rows(g['stem_figs'], False)
-            for item in items:
+                add([num(), P(g['stem'], st_txt), '', ''], (1, 2))
+            figs(g['stem_figs'], False)
+            for n, item in enumerate(g['items']):
+                if n:
+                    close()                                  # page may break before each part
                 subs = item['subs']
-                num = P(str(g['number']), st_num) if not rows else ''
                 if single:
                     p = subs[0]
                     body = f"{p['lead']}\n{p['text']}" if p['lead'] else p['text']
-                    rows.append([num, P(body, st_txt), '', P(f"[{p['marks']}]", st_mrk) if p['marks'] else ''])
-                    cmds.append(('SPAN', (1, len(rows) - 1), (2, len(rows) - 1)))
-                    figs_rows(p['figs'], False)
+                    add([num(), P(body, st_txt), '', mark(p['marks'])], (1, 2))
+                    figs(p['figs'], False)
                 elif len(subs) == 1:
                     p = subs[0]
                     body = f"{p['lead']}\n{p['text']}" if p['lead'] else p['text']
-                    rows.append([num, P(f"({item['label']})", st_txt), P(body, st_txt),
-                                 P(f"[{p['marks']}]", st_mrk) if p['marks'] else ''])
-                    figs_rows(p['figs'], True)
+                    add([num(), P(f"({item['label']})", st_txt), P(body, st_txt), mark(p['marks'])])
+                    figs(p['figs'], True)
                 else:
-                    rows.append([num, P(f"({item['label']})", st_txt), P(item['lead'], st_txt), ''])
+                    add([num(), P(f"({item['label']})", st_txt), P(item['lead'], st_txt), ''])
                     for p in subs:
                         sub_body = f"{p['sub_lead']}\n{p['text']}" if p['sub_lead'] else p['text']
                         sub = Table([[P(f"({p['label']})", st_txt), P(sub_body, st_txt)]],
@@ -1400,14 +1417,17 @@ class QuestionExtractor:
                                                  ('RIGHTPADDING', (0, 0), (-1, -1), 0),
                                                  ('TOPPADDING', (0, 0), (-1, -1), 0),
                                                  ('BOTTOMPADDING', (0, 0), (-1, -1), 0)]))
-                        rows.append(['', '', sub, P(f"[{p['marks']}]", st_mrk) if p['marks'] else ''])
-                        figs_rows(p['figs'], True)
+                        add(['', '', sub, mark(p['marks'])])
+                        figs(p['figs'], True)
             if not single:
-                rows.append(['', P(f"[Total: {g['marks']} marks]", st_total), '', ''])
-                cmds.append(('SPAN', (1, len(rows) - 1), (3, len(rows) - 1)))
-            t = Table(rows, colWidths=[C_NUM, C_LBL, C_TXT, C_MRK], splitByRow=1)
-            t.setStyle(TableStyle(cmds))
-            return t
+                add(['', P(f"[Total: {g['marks']} marks]", st_total), '', ''], (1, 3))
+            close()
+            return chunks
+
+        frame_h = PAGE_H - doc.topMargin - doc.bottomMargin
+
+        def height(flows):
+            return sum(f.wrap(WIDTH, frame_h)[1] for f in flows)
 
         for sec in layout['sections'] or [None]:
             groups = sec['groups'] if sec else layout['groups']
@@ -1422,10 +1442,16 @@ class QuestionExtractor:
                                           ('VALIGN', (0, 0), (-1, -1), 'BOTTOM')]))
                 story.append(CondPageBreak(120))
             for i, g in enumerate(groups):
-                block = [q_table(g), Spacer(1, 14)]
-                if sec and i == 0:
-                    block = [head, Spacer(1, 10)] + block      # never strand a heading
-                story.append(KeepTogether(block))
+                chunks = q_chunks(g)
+                lead_in = [head, Spacer(1, 10)] if sec and i == 0 else []   # never strand a heading
+                if height(lead_in + chunks) <= 0.4 * frame_h:
+                    # short question: keep it whole
+                    story.append(KeepTogether(lead_in + chunks + [Spacer(1, 14)]))
+                else:
+                    # long question: may continue on the next page, but only between parts
+                    story.append(KeepTogether(lead_in + chunks[:1]))
+                    story += [KeepTogether([c]) for c in chunks[1:]]
+                    story.append(Spacer(1, 14))
 
         story += [Spacer(1, 10), P('END OF QUESTION PAPER', st_end)]
         doc.build(story, canvasmaker=NumberedCanvas)
