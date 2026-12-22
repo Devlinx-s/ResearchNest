@@ -532,6 +532,15 @@ class PermissionTests(unittest.TestCase):
         db.session.expire_all()
         self.assertEqual(db.session.get(User, self.ids['admin']).status, 'active')
 
+    def test_admin_moves_student(self):
+        c = self.client_for('admin')
+        self.assertIn('Move', c.get('/admin/users?role=student').get_data(as_text=True))
+        r = self.post(c, f'/admin/users/{self.ids["s_disabled"]}/update',
+                      {'action': 'move_class', 'class_id': str(self.ids['class_b'])})
+        self.assertEqual(r.status_code, 302)
+        u = db.session.get(User, self.ids['s_disabled'])
+        self.assertEqual([e.class_id for e in u.enrollments], [self.ids['class_b']])
+
     def test_audit_written(self):
         n = AuditLog.query.filter_by(action='login').count()
         self.client_for('t_math')

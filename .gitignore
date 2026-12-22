@@ -195,3 +195,6 @@ instance/
 nltk_data/
 *.bak
 *.new
+
+# staff guide is a deliverable
+!docs/ResearchNest-Staff-Guide.pdf
