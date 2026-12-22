@@ -190,6 +190,7 @@ class Question(db.Model):
     has_formula = db.Column(db.Boolean, default=False)
     has_table = db.Column(db.Boolean, default=False)
     image_paths = db.Column(db.Text)  # JSON array
+    figure_text = db.Column(db.Text)  # words inside its figures/tables (search & categorising only)
 
     # Categorisation (nullable — filled by auto-categoriser or manually)
     unit_id = db.Column(db.Integer, db.ForeignKey('units.id'), nullable=True)

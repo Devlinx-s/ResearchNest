@@ -1,0 +1,103 @@
+{% extends "base.html" %}
+
+{% block title %}Manage Topics - ResearchNest{% endblock %}
+
+{% block content %}
+<div class="container my-4">
+    <div class="d-flex justify-content-between align-items-center mb-4">
+        <h2><i data-feather="tag" class="me-2"></i>Manage Topics</h2>
+        <div>
+            <a href="{{ url_for('manage_units') }}" class="btn btn-outline-primary">
+                <i data-feather="layers" class="me-1"></i>Manage Units
+            </a>
+            <a href="{{ url_for('admin_dashboard') }}" class="btn btn-outline-secondary">
+                <i data-feather="arrow-left" class="me-1"></i>Back to Dashboard
+            </a>
+        </div>
+    </div>
+
+    <!-- Add Topic -->
+    <div class="card mb-4">
+        <div class="card-header">
+            <h5 class="card-title mb-0">Add New Topic</h5>
+        </div>
+        <div class="card-body">
+            <form method="POST" action="{{ url_for('add_topic') }}" class="row g-3">
+                {{ form.hidden_tag() }}
+                <div class="col-md-4">
+                    <label class="form-label small">Unit</label>
+                    {{ form.unit_id(class="form-select") }}
+                </div>
+                <div class="col-md-5">
+                    <label class="form-label small">Topic name</label>
+                    {{ form.name(class="form-control", placeholder="e.g. Secondary Storage") }}
+                </div>
+                <div class="col-md-3">
+                    <label class="form-label small">Difficulty</label>
+                    {{ form.difficulty_level(class="form-select") }}
+                </div>
+                <div class="col-md-10">
+                    <label class="form-label small">Description / key terms</label>
+                    {{ form.description(class="form-control", rows=2,
+                       placeholder="Key words for this topic, e.g. magnetic optical solid state capacity durability") }}
+                </div>
+                <div class="col-md-2 d-flex align-items-end">
+                    {{ form.submit(class="btn btn-primary w-100") }}
+                </div>
+            </form>
+        </div>
+    </div>
+
+    <!-- Topics by subject and unit -->
+    {% for subject in subjects if subject.units %}
+    <div class="card mb-3">
+        <div class="card-header">
+            <h5 class="card-title mb-0">{{ subject.code }} – {{ subject.name }}</h5>
+        </div>
+        <div class="card-body">
+            {% for unit in subject.units|sort(attribute='order_index') %}
+            <div class="mb-3" id="unit-topics-{{ unit.id }}">
+                <h6 class="mb-2">{{ unit.name }}
+                    <a href="{{ url_for('manage_topics', unit_id=unit.id) }}" class="small ms-2">+ add topic</a></h6>
+                {% if unit.topics %}
+                <ul class="list-group">
+                    {% for topic in unit.topics|sort(attribute='name') %}
+                    <li class="list-group-item" id="topic-{{ topic.id }}">
+                        <div class="d-flex justify-content-between align-items-start">
+                            <div>
+                                <strong>{{ topic.name }}</strong>
+                                <span class="badge bg-secondary ms-1">{{ topic.difficulty_level or 'medium' }}</span>
+                                <a href="{{ url_for('manage_questions', subject_id=subject.id, unit_id=unit.id, topic_id=topic.id) }}"
+                                   class="badge bg-success text-decoration-none ms-1">{{ q_counts.get(topic.id, 0) }} question{{ 's' if q_counts.get(topic.id, 0) != 1 }}</a>
+                                {% if topic.description %}<div class="small text-muted">{{ topic.description }}</div>{% endif %}
+                            </div>
+                            <form method="POST" action="{{ url_for('delete_topic', topic_id=topic.id) }}"
+                                  onsubmit="return confirm('Delete topic &quot;{{ topic.name|e }}&quot;? Its questions keep their unit.');">
+                                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                                <button class="btn btn-sm btn-outline-danger" title="Delete topic"><i data-feather="trash-2"></i></button>
+                            </form>
+                        </div>
+                        <details class="mt-1">
+                            <summary class="small text-primary" style="cursor: pointer">Edit</summary>
+                            <form method="POST" action="{{ url_for('edit_topic', topic_id=topic.id) }}" class="row g-2 mt-1">
+                                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                                <div class="col-md-10"><input name="name" class="form-control form-control-sm" value="{{ topic.name }}" maxlength="100" required></div>
+                                <div class="col-md-2"><button class="btn btn-sm btn-primary w-100">Save</button></div>
+                                <div class="col-12"><textarea name="description" rows="2" class="form-control form-control-sm">{{ topic.description or '' }}</textarea></div>
+                            </form>
+                        </details>
+                    </li>
+                    {% endfor %}
+                </ul>
+                {% else %}
+                <p class="small text-muted mb-0">No topics yet.</p>
+                {% endif %}
+            </div>
+            {% endfor %}
+        </div>
+    </div>
+    {% else %}
+    <p class="text-muted">No units exist yet. <a href="{{ url_for('manage_units') }}">Add units first.</a></p>
+    {% endfor %}
+</div>
+{% endblock %}

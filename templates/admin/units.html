@@ -1,0 +1,120 @@
+{% extends "base.html" %}
+
+{% block title %}Manage Units - ResearchNest{% endblock %}
+
+{% block content %}
+<div class="container my-4">
+    <div class="d-flex justify-content-between align-items-center mb-4">
+        <h2><i data-feather="layers" class="me-2"></i>Manage Units</h2>
+        <div>
+            <a href="{{ url_for('manage_topics') }}" class="btn btn-outline-primary">
+                <i data-feather="tag" class="me-1"></i>Manage Topics
+            </a>
+            <a href="{{ url_for('admin_dashboard') }}" class="btn btn-outline-secondary">
+                <i data-feather="arrow-left" class="me-1"></i>Back to Dashboard
+            </a>
+        </div>
+    </div>
+
+    <!-- Add Unit -->
+    <div class="card mb-4">
+        <div class="card-header">
+            <h5 class="card-title mb-0">Add New Unit</h5>
+        </div>
+        <div class="card-body">
+            <form method="POST" action="{{ url_for('add_unit') }}" class="row g-3">
+                {{ form.hidden_tag() }}
+                <div class="col-md-4">
+                    <label class="form-label small">Subject</label>
+                    {{ form.subject_id(class="form-select") }}
+                </div>
+                <div class="col-md-5">
+                    <label class="form-label small">Unit name</label>
+                    {{ form.name(class="form-control", placeholder="e.g. Memory and Storage") }}
+                </div>
+                <div class="col-md-3">
+                    <label class="form-label small">Order</label>
+                    {{ form.order_index(class="form-control") }}
+                </div>
+                <div class="col-md-10">
+                    <label class="form-label small">Description / key terms</label>
+                    {{ form.description(class="form-control", rows=2,
+                       placeholder="Key words that appear in this unit's questions, e.g. RAM ROM virtual memory secondary storage SSD") }}
+                </div>
+                <div class="col-md-2 d-flex align-items-end">
+                    {{ form.submit(class="btn btn-primary w-100") }}
+                </div>
+            </form>
+            <p class="small text-muted mt-2 mb-0">
+                Questions are matched to units using the unit name, this description and the unit's topics.
+                Listing the terms that appear in exam questions gives the best automatic categorisation.
+            </p>
+        </div>
+    </div>
+
+    <!-- Units by subject -->
+    {% for subject in subjects %}
+    <div class="card mb-3" id="subject-{{ subject.id }}">
+        <div class="card-header d-flex justify-content-between align-items-center">
+            <h5 class="card-title mb-0">{{ subject.code }} – {{ subject.name }}</h5>
+            <span class="badge bg-info">{{ subject.units|length }} unit{{ 's' if subject.units|length != 1 }}</span>
+        </div>
+        <div class="card-body p-0">
+            {% if subject.units %}
+            <div class="table-responsive">
+                <table class="table table-hover mb-0 align-middle">
+                    <thead>
+                        <tr>
+                            <th style="width: 4rem">#</th>
+                            <th>Unit</th>
+                            <th style="width: 7rem">Topics</th>
+                            <th style="width: 8rem">Questions</th>
+                            <th style="width: 9rem"></th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        {% for unit in subject.units|sort(attribute='order_index') %}
+                        <tr id="unit-{{ unit.id }}">
+                            <td>{{ unit.order_index }}</td>
+                            <td>
+                                <strong>{{ unit.name }}</strong>
+                                {% if unit.description %}<div class="small text-muted">{{ unit.description }}</div>{% endif %}
+                                <details class="mt-2">
+                                    <summary class="small text-primary" style="cursor: pointer">Edit</summary>
+                                    <form method="POST" action="{{ url_for('edit_unit', unit_id=unit.id) }}" class="row g-2 mt-1">
+                                        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                                        <div class="col-md-8"><input name="name" class="form-control form-control-sm" value="{{ unit.name }}" maxlength="100" required></div>
+                                        <div class="col-md-2"><input name="order_index" type="number" min="1" class="form-control form-control-sm" value="{{ unit.order_index }}"></div>
+                                        <div class="col-md-2"><button class="btn btn-sm btn-primary w-100">Save</button></div>
+                                        <div class="col-12"><textarea name="description" rows="2" class="form-control form-control-sm">{{ unit.description or '' }}</textarea></div>
+                                    </form>
+                                </details>
+                            </td>
+                            <td>
+                                <a href="{{ url_for('manage_topics') }}#unit-topics-{{ unit.id }}" class="badge bg-secondary text-decoration-none">
+                                    {{ unit.topics|length }} topic{{ 's' if unit.topics|length != 1 }}</a>
+                            </td>
+                            <td>
+                                <a href="{{ url_for('manage_questions', subject_id=subject.id, unit_id=unit.id) }}" class="badge bg-success text-decoration-none">
+                                    {{ q_counts.get(unit.id, 0) }} question{{ 's' if q_counts.get(unit.id, 0) != 1 }}</a>
+                            </td>
+                            <td class="text-end">
+                                <form method="POST" action="{{ url_for('delete_unit', unit_id=unit.id) }}" class="d-inline"
+                                      onsubmit="return confirm('Delete unit &quot;{{ unit.name|e }}&quot; and its {{ unit.topics|length }} topics? Its questions stay in the bank but become uncategorised.');">
+                                    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                                    <button class="btn btn-sm btn-outline-danger" title="Delete unit"><i data-feather="trash-2"></i></button>
+                                </form>
+                            </td>
+                        </tr>
+                        {% endfor %}
+                    </tbody>
+                </table>
+            </div>
+            {% else %}
+            <p class="text-muted p-3 mb-0">No units yet. Add one above to start categorising this subject's questions.</p>
+            {% endif %}
+        </div>
+    </div>
+    {% endfor %}
+</div>
+{% endblock %}

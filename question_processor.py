@@ -13,6 +13,7 @@ Question bank pipeline.
 import json
 import os
 import random
+import functools
 import re
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -60,6 +61,8 @@ class ExtractedQuestion:
     has_formula: bool = False
     has_diagram: bool = False
     has_table: bool = False
+    images: List[str] = field(default_factory=list)   # PNG crops of figures/diagrams
+    figure_text: str = ''         # words printed inside those figures (tables, labels)
 
 
 @dataclass
@@ -72,6 +75,17 @@ class _Node:
     marks: Optional[int] = None
     context: str = ''             # ancestor stems, captured when node starts
     closed: bool = False          # a marks token has been seen for this node
+    graphics: List[int] = field(default_factory=list)       # figures inside this node
+    ctx_graphics: List[int] = field(default_factory=list)   # figures of ancestor stems
+    size: int = 0                 # characters collected (runaway guard)
+
+
+@dataclass
+class _Graphic:
+    page: int                     # 0-based page index
+    rect: 'fitz.Rect'
+    raster: bool
+    text: List[str] = field(default_factory=list)
 
 
 # ===========================================================================
@@ -85,12 +99,13 @@ _MARKS = re.compile(
     r'|\(\s*(\d{1,2})\s*(?:marks?|m)\s*\)'               # (3 marks)  (3m)
     r'|\b(\d{1,2})\s*marks\s*$',                         # ... 10 marks
     re.IGNORECASE)
-_TOP = re.compile(r'^(?:Q(?:uestion|n|\.)?\s*)?(\d{1,2})\*?(?:\s*[.):]\s*|\s+|$)(.*)$', re.IGNORECASE)
+_TOP = re.compile(r'^(?:Q(?:uestion|n|\.)?\s*)?(\d{1,4})\*?(?:\s*[.):]\s*|\s+|$)(.*)$', re.IGNORECASE)
 # a real question sentence has lowercase words (barcodes / reference codes don't)
 _SENTENCE = re.compile(r'[A-Za-z]{2,}\W+.*[a-z]{3,}|[a-z]{3,}\W+.*[A-Za-z]{2,}')
 _LETTER = re.compile(r'^\(([a-z])\)\s*(.*)$|^([a-z])[).]\s+(.*)$')
 _ROMAN_RE = re.compile(r'^\((i{1,3}|iv|vi{0,3}|ix|x)\)\s*(.*)$|^(i{1,3}|iv|vi{0,3}|ix|x)[).]\s+(.*)$')
 _SECTION = re.compile(r'^(?:SECTION|PART)\s+([A-Z]|[IVX]+|\d)\b[\s:–-]*(.*)$', re.IGNORECASE)
+_MATH = re.compile(r'[=∑∫√π≤≥≠±×÷∞∂∆θλμσφω²³¹⁰⁴-⁹₀-₉′⁺⁻ⁿ^]|\\frac|\\sqrt|\b[a-z]\s*\(\s*[a-z]\s*\)\s*=')
 
 _BOILERPLATE = [re.compile(p, re.IGNORECASE) for p in [
     r'^©', r'^turn over$', r'^(please\s+)?do\s+not\s+write', r'^blank\s+page$',
@@ -104,15 +119,42 @@ _STOP = [re.compile(p, re.IGNORECASE) for p in [
     r'^if additional (answer )?space is required',
 ]]
 
+# Unicode super/subscripts for formulas such as x², H₂O, ∫₀¹
+_SUP = str.maketrans('0123456789+-−=()ni', '⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻⁻⁼⁽⁾ⁿⁱ')
+_SUB = str.maketrans('0123456789+-−=()aeoxijnmt', '₀₁₂₃₄₅₆₇₈₉₊₋₋₌₍₎ₐₑₒₓᵢⱼₙₘₜ')
+_SUP_OK = set('0123456789+-−=()ni')
+_SUB_OK = set('0123456789+-−=()aeoxijnmt')
+
+_MAX_NODE_CHARS = 6000           # a "question" longer than this means numbering was missed
+_MAX_FIGURES_PER_QUESTION = 4
+
+
+def _script(text: str, kind: str) -> str:
+    t = text.strip()
+    if not t:
+        return ''
+    if kind == 'sup':
+        return t.translate(_SUP) if set(t) <= _SUP_OK else f"^({t})" if len(t) > 1 else f"^{t}"
+    return t.translate(_SUB) if set(t) <= _SUB_OK else f"_({t})" if len(t) > 1 else f"_{t}"
+
 
 class PDFQuestionExtractor:
-    """Parse an exam paper into leaf questions with their parent context."""
+    """Parse an exam paper into leaf questions with their parent context.
 
-    def __init__(self, pdf_path: str):
+    Reads every page once, keeping positions, so it can
+      * rebuild lines whose superscripts/subscripts PDF tools split apart,
+      * find figures (embedded images, vector drawings, table grids) and
+        attach each one to the question it sits in.
+    """
+
+    def __init__(self, pdf_path: str, image_dir: Optional[str] = None):
         self.pdf_path = pdf_path
         self.doc = fitz.open(pdf_path)
         self.total_pages = len(self.doc)
         self.progress_callback = None
+        self.image_dir = image_dir          # where figure PNGs go (None = don't render)
+        self.text_chars = 0
+        self.graphics: List[_Graphic] = []
 
     def set_progress_callback(self, cb):
         self.progress_callback = cb
@@ -129,37 +171,224 @@ class PDFQuestionExtractor:
 
     # ------------------------------------------------------------------ #
     def has_text_layer(self) -> bool:
-        return any(len(p.get_text().strip()) > 50 for p in self.doc)
+        """Only meaningful after extract_questions(): avoids a second read."""
+        return self.text_chars > 50 * max(1, min(self.total_pages, 3))
 
-    def _lines(self):
-        """Yield (page_no, cleaned_line, raw_line) for every useful line."""
+    # ---- page reading -------------------------------------------------- #
+    def _repeated_images(self):
+        """xrefs of images on 3+ pages: logos, letterheads — not question figures."""
+        if self.total_pages < 4:
+            return set()
+        count: Dict[int, int] = {}
+        for page in self.doc:
+            for xref in {img[0] for img in page.get_images()}:
+                count[xref] = count.get(xref, 0) + 1
+        return {x for x, c in count.items() if c >= 3}
+
+    @staticmethod
+    def _visual_lines(page):
+        """Spans grouped into visual lines (fixes split super/subscripts)."""
+        spans = []
+        d = page.get_text('dict', flags=fitz.TEXT_PRESERVE_WHITESPACE | fitz.TEXT_MEDIABOX_CLIP)
+        for b in d['blocks']:
+            if b.get('type') != 0:
+                continue
+            for l in b['lines']:
+                for sp in l['spans']:
+                    if sp['text'].strip():
+                        spans.append(sp)
+        if not spans:
+            return []
+
+        # 1) full-size text: one line per baseline
+        sizes = sorted(sp['size'] for sp in spans)
+        median = sizes[len(sizes) // 2]
+        big = [sp for sp in spans if sp['size'] >= 0.9 * median]
+        small = [sp for sp in spans if sp['size'] < 0.9 * median]
+
+        def group(sps):
+            out = []
+            for sp in sorted(sps, key=lambda s: s['origin'][1]):
+                y = sp['origin'][1]
+                for ln in out[-3:]:
+                    if abs(ln['base'] - y) <= 0.3 * max(ln['size'], sp['size']):
+                        ln['spans'].append(sp)
+                        ln['y0'], ln['y1'] = min(ln['y0'], sp['bbox'][1]), max(ln['y1'], sp['bbox'][3])
+                        break
+                else:
+                    out.append({'base': y, 'size': sp['size'], 'spans': [sp],
+                                'y0': sp['bbox'][1], 'y1': sp['bbox'][3]})
+            return out
+
+        lines = group(big)
+        # 2) small text (super/subscripts, limits) joins the line it overlaps most
+        loose = []
+        for sp in small:
+            y0, y1 = sp['bbox'][1], sp['bbox'][3]
+            best, best_ov = None, 0.0
+            for ln in lines:
+                ov = min(y1, ln['y1']) - max(y0, ln['y0'])
+                x_near = any(abs(sp['bbox'][0] - o['bbox'][2]) < 3 * ln['size'] or
+                             abs(o['bbox'][0] - sp['bbox'][2]) < 3 * ln['size'] or
+                             (o['bbox'][0] <= sp['bbox'][0] <= o['bbox'][2]) for o in ln['spans'])
+                if ov > best_ov and x_near:
+                    best, best_ov = ln, ov
+            if best is not None and best_ov >= 0.3 * (y1 - y0):
+                best['spans'].append(sp)
+            else:
+                loose.append(sp)
+        lines += group(loose)                  # footnotes etc. that are small throughout
+        lines.sort(key=lambda ln: ln['y0'])
+
+        out = []
+        for ln in lines:
+            sps = sorted(ln['spans'], key=lambda sp: sp['bbox'][0])
+            size, base = ln['size'], ln['base']
+            text, prev_x1, scripted = '', None, False
+            for sp in sps:
+                t = sp['text']
+                kind = None
+                if sp['size'] < 0.9 * size and len(t.strip()) <= 6:
+                    if sp['origin'][1] < base - 0.15 * size:
+                        kind = 'sup'
+                    elif sp['origin'][1] > base + 0.08 * size:
+                        kind = 'sub'
+                if kind:
+                    text = text.rstrip() + _script(t, kind)
+                    scripted = True
+                else:
+                    gap = sp['bbox'][0] - prev_x1 if prev_x1 is not None else 0
+                    if text and gap > 0.2 * size and not text.endswith(' ') and not t.startswith(' '):
+                        text += ' '
+                    text += t
+                prev_x1 = sp['bbox'][2]
+            x0 = min(sp['bbox'][0] for sp in sps)
+            x1 = max(sp['bbox'][2] for sp in sps)
+            out.append({'text': re.sub(r'\s+', ' ', text).strip(), 'scripted': scripted,
+                        'rect': fitz.Rect(x0, ln['y0'], x1, ln['y1'])})
+        return out
+
+    def _page_graphics(self, page, idx, skip_xrefs):
+        """Figure regions on a page: raster images + clusters of vector drawings."""
+        W, H = page.rect.width, page.rect.height
+        items = []   # [rect, raster, filled, is_horizontal_rule]
+        for info in page.get_image_info(xrefs=True):
+            r = fitz.Rect(info['bbox']) & page.rect
+            if info.get('xref') in skip_xrefs or r.width < 25 or r.height < 25:
+                continue
+            items.append([r, True, True, False])
+        try:
+            drawings = page.get_drawings()
+        except Exception:
+            drawings = []
+        if len(drawings) <= 4000:            # pathological pages: skip vector analysis
+            for dr in drawings:
+                r = fitz.Rect(dr['rect'])
+                hrule = r.height < 2 and not dr.get('fill')
+                if r.width < 1 and r.height < 1:
+                    continue
+                # hairlines have zero width/height; PyMuPDF treats such rects as
+                # empty and ignores them in unions/intersections — give them body
+                r = fitz.Rect(r.x0 - 0.5, r.y0 - 0.5, r.x1 + 0.5, r.y1 + 0.5)
+                items.append([r, False, bool(dr.get('fill')), hrule])
+
+        clusters = []   # [rect, n_items, raster, filled, only_horizontal_rules]
+        for r, raster, filled, hrule in items:
+            grown = fitz.Rect(r.x0 - 10, r.y0 - 10, r.x1 + 10, r.y1 + 10)
+            hit = [c for c in clusters if c[0].intersects(grown)]
+            merged = [fitz.Rect(r), 1, raster, filled, hrule]
+            for c in hit:
+                merged[0] |= c[0]
+                merged[1] += c[1]
+                merged[2] = merged[2] or c[2]
+                merged[3] = merged[3] or c[3]
+                merged[4] = merged[4] and c[4]
+                clusters.remove(c)
+            clusters.append(merged)
+
+        # merging can make two clusters touch that didn't before: repeat until stable
+        changed = True
+        while changed and len(clusters) > 1:
+            changed = False
+            for i in range(len(clusters)):
+                a = clusters[i]
+                ga = fitz.Rect(a[0].x0 - 10, a[0].y0 - 10, a[0].x1 + 10, a[0].y1 + 10)
+                for j in range(i + 1, len(clusters)):
+                    b = clusters[j]
+                    if ga.intersects(b[0]):
+                        a[0] |= b[0]
+                        a[1] += b[1]
+                        a[2] = a[2] or b[2]
+                        a[3] = a[3] or b[3]
+                        a[4] = a[4] and b[4]
+                        del clusters[j]
+                        changed = True
+                        break
+                if changed:
+                    break
+
+        out = []
+        for rect, n, raster, filled, only_rules in clusters:
+            area = rect.width * rect.height
+            if area > 0.6 * W * H:                          # page frame / boxed layout
+                continue
+            if only_rules:                                  # header rules / answer lines
+                continue
+            if not raster and (rect.width < 40 or rect.height < 25 or n < 2) and not filled:
+                continue                                    # empty answer box / tick box / stray line
+            if not raster and area < 2000:
+                continue
+            out.append(_Graphic(idx, rect, raster))
+        return out
+
+    def _read(self):
+        """One pass over the document → ordered items:
+           ('text', page_no, line, raw, scripted) and ('graphic', page_no, graphic_id)."""
+        skip_xrefs = self._repeated_images()
+        items = []
         for idx, page in enumerate(self.doc):
             pno = idx + 1
-            self._progress(idx, f"Reading page {pno}/{self.total_pages}…")
-            raw_lines = page.get_text('text').split('\n')
-            for li, raw in enumerate(raw_lines):
-                raw = raw.strip()
+            vlines = self._visual_lines(page)
+            graphics = self._page_graphics(page, idx, skip_xrefs)
+            self.text_chars += sum(len(l['text']) for l in vlines)
+
+            page_items = []
+            for g in graphics:
+                self.graphics.append(g)
+                page_items.append((g.rect.y0, 0, ('graphic', pno, len(self.graphics) - 1)))
+            for li, l in enumerate(vlines):
+                raw = l['text']
                 if not raw:
                     continue
                 if any(p.search(raw) for p in _STOP):
-                    return
-                # page number printed at the top of the page
-                if li < 3 and raw == str(pno):
+                    page_items = [it for it in page_items if it[0] < l['rect'].y0]
+                    items.extend(it[2] for it in sorted(page_items, key=lambda x: (x[0], x[1])))
+                    self._progress(self.total_pages - 1, f"Read {pno}/{self.total_pages} pages (end of questions)")
+                    return items
+                if li < 3 and raw == str(pno):              # page number at the top
                     continue
                 if any(p.search(raw) for p in _BOILERPLATE):
                     continue
+                # text inside a figure/table (labels, cells) is part of the picture —
+                # unless it is a question number, a marks token or a real sentence
+                if any(g.rect.contains(l['rect']) for g in graphics) and \
+                        not (_TOP.match(raw) and len(raw) > 3) and not _MARKS.search(raw) and \
+                        not _LETTER.match(raw) and len(raw.split()) <= 12:
+                    next(g for g in graphics if g.rect.contains(l['rect'])).text.append(raw)
+                    continue
                 had_dots = bool(_DOTS.search(raw))
                 line = re.sub(r'\s+', ' ', _DOTS.sub(' ', raw)).strip()
-                if not line:
+                if not line or (had_dots and len(line.split()) <= 2 and not _MARKS.search(line)):
                     continue
-                # answer lines like "IPv4 ........" / "1 ........" → drop label
-                if had_dots and len(line.split()) <= 2 and not _MARKS.search(line):
-                    continue
-                yield pno, line, raw
+                page_items.append((l['rect'].y0, 1, ('text', pno, line, raw, l['scripted'])))
+            items.extend(it[2] for it in sorted(page_items, key=lambda x: (x[0], x[1])))
+            self._progress(idx, f"Reading page {pno}/{self.total_pages}…")
+        return items
 
     # ------------------------------------------------------------------ #
     def extract_questions(self) -> List[ExtractedQuestion]:
-        lines = list(self._lines())
+        items = self._read()
+        texts = [it for it in items if it[0] == 'text']
         roots: List[_Node] = []
         state = {'section': '', 'section_restart': False}
         stack: List[_Node] = []          # current path: [question, part, subpart]
@@ -178,7 +407,8 @@ class PDFQuestionExtractor:
 
         def open_node(label, level, page, text):
             del stack[level:]
-            node = _Node(label=label, level=level, page=page, context=ctx_for(level))
+            node = _Node(label=label, level=level, page=page, context=ctx_for(level),
+                         ctx_graphics=[g for n in stack[:level] for g in n.ctx_graphics + n.graphics][-_MAX_FIGURES_PER_QUESTION:])
             if level == 0:
                 roots.append(node)
                 sections[id(node)] = state['section']
@@ -224,22 +454,26 @@ class PDFQuestionExtractor:
                     return True
             return False
 
+        def target():
+            """Node that free text / figures belong to right now."""
+            node = current()
+            if node is not None and node.closed and node.level > 0:
+                return stack[node.level - 1]     # after a finished part = context for next sibling
+            return node
+
         def consume(text, page):
             """Add text to the current node, splitting on marks tokens."""
             while text:
                 m = _MARKS.search(text)
                 before = text[:m.start()] if m else text
                 before = before.strip()
-                if before:
-                    if not try_part(before, page):
-                        node = current()
-                        if node is None:
-                            return
-                        if node.closed and node.level > 0:
-                            # text after a finished part = context for next sibling
-                            stack[node.level - 1].lines.append(before)
-                        else:
-                            node.lines.append(before)
+                if before and not try_part(before, page):
+                    node = target()
+                    if node is None:
+                        return
+                    if node.size < _MAX_NODE_CHARS:
+                        node.lines.append(before)
+                        node.size += len(before)
                 if not m:
                     return
                 node = current()
@@ -248,7 +482,15 @@ class PDFQuestionExtractor:
                     node.closed = True
                 text = text[m.end():].strip()
 
-        for i, (page, line, raw) in enumerate(lines):
+        ti = -1
+        for it in items:
+            if it[0] == 'graphic':
+                node = target()
+                if node is not None:
+                    node.graphics.append(it[2])
+                continue
+            ti += 1
+            _k, page, line, raw, _scr = it
             sm = _SECTION.match(line)
             if sm and len(line.split()) <= 8:
                 state['section'] = line
@@ -259,10 +501,12 @@ class PDFQuestionExtractor:
             if tm and not _DOTS.search(raw):
                 num, rest = int(tm.group(1)), tm.group(2).strip()
                 last = int(roots[-1].label) if roots else 0
-                ok_number = (num in (last + 1, last + 2)) or \
+                # if the current question has grown huge we probably missed a number
+                window = 15 if roots and roots[-1].size >= _MAX_NODE_CHARS // 2 else 2
+                ok_number = (last < num <= last + window) or \
                             (not roots and num <= 3) or \
                             (state['section_restart'] and num == 1)
-                ok_text = (not rest and self._next_is_text(lines, i)) or \
+                ok_text = (not rest and self._next_is_text(texts, ti)) or \
                           rest.startswith('(') or bool(_SENTENCE.search(rest))
                 if ok_number and ok_text:
                     state['section_restart'] = False
@@ -273,19 +517,54 @@ class PDFQuestionExtractor:
                 consume(line, page)
 
         self._progress(self.total_pages - 1, "Structuring questions…")
-        out: List[ExtractedQuestion] = []
+        leaves = []
         for root in roots:
             self._collapse_mcq(root)
             for leaf, number in self._leaves(root, root.label):
                 q = self._to_question(leaf, number, sections.get(id(root), ''))
                 if q:
-                    out.append(q)
-        return out
+                    leaves.append((q, leaf))
+        self._render_figures(leaves)
+        return [q for q, _ in leaves]
 
     # ------------------------------------------------------------------ #
+    def _render_figures(self, leaves):
+        """Crop each figure used by a question to a PNG (once per figure)."""
+        used = {g for _q, leaf in leaves
+                for g in (leaf.ctx_graphics + leaf.graphics)[:_MAX_FIGURES_PER_QUESTION]}
+        if not used:
+            return
+        paths: Dict[int, str] = {}
+        if self.image_dir:
+            os.makedirs(self.image_dir, exist_ok=True)
+            for n, gid in enumerate(sorted(used), 1):
+                g = self.graphics[gid]
+                if n % 10 == 1:
+                    self._progress(self.total_pages - 1, f"Saving figures {n}/{len(used)}…")
+                page = self.doc[g.page]
+                pad = 0 if g.raster else 1.5
+                clip = fitz.Rect(g.rect.x0 - pad, g.rect.y0 - pad, g.rect.x1 + pad, g.rect.y1 + pad) & page.rect
+                try:
+                    pix = page.get_pixmap(clip=clip, dpi=150)
+                    path = os.path.join(self.image_dir, f"p{g.page + 1}_fig{gid}.png")
+                    pix.save(path)
+                    paths[gid] = path
+                except Exception:
+                    continue
+        for q, leaf in leaves:
+            gids = (leaf.ctx_graphics + leaf.graphics)[:_MAX_FIGURES_PER_QUESTION]
+            q.images = [paths[g] for g in gids if g in paths]
+            q.figure_text = ' '.join(t for g in gids for t in self.graphics[g].text)[:4000]
+            if gids:
+                q.has_diagram = True
+                if q.question_type == 'Short Answer' and re.search(r'\b(diagram|figure|graph|shown|below|above)\b',
+                                                                   q.question_text, re.I):
+                    q.question_type = 'Diagram-based'
+
     @staticmethod
-    def _next_is_text(lines, i) -> bool:
-        for _p, nxt, _r in lines[i + 1:i + 3]:
+    def _next_is_text(texts, i) -> bool:
+        for it in texts[i + 1:i + 3]:
+            nxt = it[2]
             if re.match(r'^\(?[a-z]\)', nxt) or _SENTENCE.search(nxt):
                 return True
         return False
@@ -299,6 +578,7 @@ class PDFQuestionExtractor:
                 all(len(' '.join(k.lines).split()) <= 15 for k in kids):
             opts = [f"({k.label}) {' '.join(k.lines)}" for k in kids]
             node.lines.append(' '.join(opts))
+            node.graphics += [g for k in kids for g in k.graphics]
             node.children = []
             node.mcq = True
 
@@ -312,7 +592,9 @@ class PDFQuestionExtractor:
 
     def _to_question(self, leaf: _Node, number: str, section: str) -> Optional[ExtractedQuestion]:
         own = ' '.join(leaf.lines).strip()
-        if len(re.findall(r'[A-Za-z]{2,}', own)) < 3:
+        words = len(re.findall(r'[A-Za-z]{2,}', own))
+        # short maths questions ("Evaluate ∫₀¹ x² dx.") have few words but are real
+        if words < 3 and not (words >= 1 and _MATH.search(own) and leaf.marks):
             return None
         text = f"{leaf.context}\n{own}".strip() if leaf.context else own
         text = re.sub(r'[ \t]+', ' ', text)
@@ -323,8 +605,9 @@ class PDFQuestionExtractor:
             page_number=leaf.page,
             section=section[:255],
             marks=leaf.marks or 0,
-            has_formula=bool(re.search(r'[=∑∫√^]|\\frac|\\sqrt', own)),
-            has_diagram=bool(re.search(r'\b(diagram|figure|fig\.|draw|sketch|graph)\b', own, re.I)),
+            has_formula=bool(_MATH.search(own)),
+            # not "graph": in CS that's usually the data structure, not a picture
+            has_diagram=bool(re.search(r'\b(diagram|figure|fig\.|draw|sketch|plot)\b', own, re.I)),
             has_table=bool(re.search(r'\btable\b', own, re.I)),
         )
         q.question_type = 'Multiple Choice' if is_mcq else _question_type(own)
@@ -397,9 +680,14 @@ def normalise_text(text: str) -> str:
 # ===========================================================================
 # Categorisation
 # ===========================================================================
+@functools.lru_cache(maxsize=50000)
+def _stem(word: str) -> str:
+    return _STEMMER.stem(word)
+
+
 def _tokens(text: str) -> List[str]:
     words = re.findall(r'[a-zA-Z][a-zA-Z0-9+#]*', (text or '').lower())
-    return [_STEMMER.stem(w) for w in words
+    return [_stem(w) for w in words
             if len(w) > 1 and w not in _STOPWORDS and w not in _EXAM_WORDS]
 
 
@@ -459,7 +747,8 @@ class QuestionCategoriser:
             extra = ' '.join(f"{t.name} {t.description or ''}" for t in self.topics if t.unit_id == u.id)
             unit_docs.append(self._profile(u.name, u.description, extra))
         topic_docs = [self._profile(t.name, t.description) for t in self.topics]
-        q_docs = [self._weighted(q.question_text) for q in todo]
+        q_docs = [self._weighted(q.question_text + (' ' + q.figure_text if q.figure_text else ''))
+                  for q in todo]
 
         vec = TfidfVectorizer(tokenizer=_tokens, lowercase=False, token_pattern=None,
                               ngram_range=(1, 2), sublinear_tf=True)
@@ -472,17 +761,19 @@ class QuestionCategoriser:
         su = cosine_similarity(Q, U)
         st = cosine_similarity(Q, T) if nt else None
 
+        unit_idx = {u.id: k for k, u in enumerate(self.units)}
+        topic_unit_idx = [unit_idx.get(t.unit_id) for t in self.topics]
         assigned = 0
         for i, q in enumerate(todo):
-            qt = set(_tokens(q.question_text.rpartition('\n')[2]))
+            qt = set(_tokens(q.question_text.rpartition('\n')[2] + ' ' + (q.figure_text or '')))
             u_scores = [su[i, j] + self._phrase_boost(qt, u.name) for j, u in enumerate(self.units)]
             t_scores = ([st[i, j] + self._phrase_boost(qt, t.name) for j, t in enumerate(self.topics)]
                         if nt else [])
 
             # a strong topic hit also votes for its unit
-            for j, t in enumerate(self.topics):
-                k = next(k for k, u in enumerate(self.units) if u.id == t.unit_id)
-                u_scores[k] = max(u_scores[k], 0.8 * t_scores[j])
+            for j, k in enumerate(topic_unit_idx):
+                if k is not None:
+                    u_scores[k] = max(u_scores[k], 0.8 * t_scores[j])
 
             bu = max(range(nu), key=lambda k: u_scores[k])
             q.unit_id, q.topic_id = None, None
@@ -678,7 +969,20 @@ class QuestionExtractor:
         self.progress_callback = callback
 
     # ------------------------------------------------------------------ #
+    @staticmethod
+    def figure_dir(document_id: int) -> str:
+        from app import app
+        return os.path.join(app.config['UPLOAD_FOLDER'], 'question_figures', str(document_id))
+
     def process_document(self, document_id: int, replace_existing: bool = False) -> bool:
+        """Extract → save → categorise one uploaded paper, reporting real progress.
+
+        Progress bands: reading pages 5–80 %, figures 80–85 %, saving 85–92 %,
+        assigning units 92–99 %, done 100 %. Status writes are throttled so a
+        300-page paper doesn't do 300 commits.
+        """
+        import shutil
+        import time
         from app import app, db
         from models import Question, QuestionDocument
 
@@ -688,36 +992,55 @@ class QuestionExtractor:
             return False
 
         extractor = None
+        last_write = [0.0, -1]
+
+        def report(status, message, pct, force=False):
+            now = time.monotonic()
+            if force or pct != last_write[1] and now - last_write[0] >= 0.25:
+                last_write[0], last_write[1] = now, pct
+                document.update_status(status, message, pct)
+
         try:
-            document.update_status(QuestionDocument.STATUS_PROCESSING, "Opening document…", 5)
+            document.extraction_started_at = datetime.now()
+            document.processed_at = None
+            report(QuestionDocument.STATUS_PROCESSING, "Opening document…", 2, force=True)
             if not os.path.exists(document.file_path):
                 raise FileNotFoundError("The uploaded PDF file is missing on the server.")
 
-            extractor = PDFQuestionExtractor(document.file_path)
+            fig_dir = self.figure_dir(document.id)
+            if replace_existing and os.path.isdir(fig_dir):
+                shutil.rmtree(fig_dir, ignore_errors=True)
+
+            extractor = PDFQuestionExtractor(document.file_path, image_dir=fig_dir)
             document.total_pages = extractor.total_pages
             document.processed_pages = 0
-            db.session.commit()
-
-            if not extractor.has_text_layer():
-                raise ValueError("This PDF has no selectable text (it looks scanned). "
-                                 "Please upload a text-based PDF.")
+            report(QuestionDocument.STATUS_EXTRACTING,
+                   f"Reading page 1/{extractor.total_pages}…", 5, force=True)
 
             def _cb(page, total, msg=None):
                 document.processed_pages = min(page + 1, total)
-                document.update_status(QuestionDocument.STATUS_EXTRACTING,
-                                       msg or f"Page {page + 1}/{total}",
-                                       10 + int(70 * (page + 1) / max(total, 1)))
+                fm = re.match(r'Saving figures (\d+)/(\d+)', msg or '')
+                if fm:
+                    pct = 80 + int(5 * int(fm.group(1)) / max(int(fm.group(2)), 1))
+                elif msg and msg.startswith('Structuring'):
+                    pct = 80
+                else:
+                    pct = 5 + int(75 * (page + 1) / max(total, 1))
+                report(QuestionDocument.STATUS_EXTRACTING, msg or f"Page {page + 1}/{total}", pct,
+                       force=page + 1 >= total and pct >= 80)
 
             extractor.set_progress_callback(_cb)
             extracted = extractor.extract_questions()
             app.logger.info(f"Document {document_id}: parsed {len(extracted)} questions")
 
+            if not extractor.has_text_layer():
+                raise ValueError("This PDF has no selectable text (it looks scanned). "
+                                 "Please upload a text-based PDF.")
             if not extracted:
                 raise ValueError("No questions were recognised. The paper should number questions "
                                  "like '1', '1.', 'Q1' with parts '(a)', '(i)'.")
 
-            document.update_status(QuestionDocument.STATUS_SAVING,
-                                   f"Saving {len(extracted)} questions…", 85)
+            report(QuestionDocument.STATUS_SAVING, f"Saving {len(extracted)} questions…", 85, force=True)
 
             if replace_existing:
                 Question.query.filter_by(document_id=document.id).delete()
@@ -740,7 +1063,9 @@ class QuestionExtractor:
                     question_type=eq.question_type,
                     difficulty_level=infer_difficulty(eq.question_text, eq.marks),
                     marks=eq.marks,
-                    has_image=eq.has_diagram,
+                    has_image=eq.has_diagram or bool(eq.images),
+                    image_paths=json.dumps(eq.images) if eq.images else None,
+                    figure_text=eq.figure_text or None,
                     has_formula=eq.has_formula,
                     has_table=eq.has_table,
                     document_id=document.id,
@@ -750,14 +1075,18 @@ class QuestionExtractor:
                 )
                 db.session.add(q)
                 new_questions.append(q)
-            db.session.flush()
 
-            document.update_status(QuestionDocument.STATUS_SAVING,
-                                   "Assigning questions to units and topics…", 92)
-            cat = QuestionCategoriser(document.subject_id)
-            assigned, _ = cat.categorise(new_questions)
+            # categorise before committing: a commit would expire every object
+            # and make the categoriser reload them one query at a time
+            with db.session.no_autoflush:
+                document.extraction_status = QuestionDocument.STATUS_SAVING
+                cat = QuestionCategoriser(document.subject_id)
+                assigned, _ = cat.categorise(new_questions)
+            report(QuestionDocument.STATUS_SAVING,
+                   f"Assigned units to {assigned} of {len(new_questions)} questions…", 95, force=True)
 
             estimated = sum(1 for e in extracted if e.marks_estimated)
+            figures = sum(1 for e in extracted if e.images)
             msg = [f"Extracted {len(new_questions)} questions"]
             if dupes:
                 msg.append(f"{dupes} duplicates skipped")
@@ -765,6 +1094,8 @@ class QuestionExtractor:
                 msg.append("subject has no units yet — add units, then re-categorise")
             else:
                 msg.append(f"{assigned} assigned to a unit")
+            if figures:
+                msg.append(f"{figures} with figures")
             if estimated:
                 msg.append(f"marks estimated for {estimated}")
 
@@ -868,7 +1199,11 @@ class QuestionExtractor:
         os.makedirs(out_dir, exist_ok=True)
         file_path = os.path.join(out_dir, filename)
 
+        font, bold = _pdf_fonts()
         styles = getSampleStyleSheet()
+        for st in styles.byName.values():
+            if hasattr(st, 'fontName'):
+                st.fontName = bold if 'Bold' in st.fontName or st.name.startswith('Heading') else font
         title_style = ParagraphStyle('QTitle', parent=styles['Heading1'], fontSize=17,
                                      alignment=1, spaceAfter=4)
         sub_style = ParagraphStyle('QSub', parent=styles['Heading3'], alignment=1,
@@ -883,7 +1218,7 @@ class QuestionExtractor:
 
         def _header_footer(canvas, doc):
             canvas.saveState()
-            canvas.setFont('Helvetica-Bold', 9)
+            canvas.setFont(bold, 9)
             canvas.setFillColor(colors.HexColor('#3498db'))
             canvas.drawString(50, A4[1] - 40, subject.name if subject else "ResearchNest")
             canvas.drawRightString(A4[0] - 50, A4[1] - 40, f"Page {canvas.getPageNumber()}")
@@ -895,7 +1230,7 @@ class QuestionExtractor:
                                      preserveAspectRatio=True, mask='auto')
                 except Exception:
                     pass
-            canvas.setFont('Helvetica', 8)
+            canvas.setFont(font, 8)
             canvas.setFillColor(colors.grey)
             canvas.drawString(50, 30, "ResearchNest Question Bank")
             canvas.drawRightString(A4[0] - 50, 30, datetime.now().strftime('%Y-%m-%d'))
@@ -916,8 +1251,9 @@ class QuestionExtractor:
             meta.append(['Units', Paragraph(escape(names), q_style), '', ''])
         tbl = Table(meta, colWidths=[85, 180, 85, 145])
         tbl.setStyle(TableStyle([
-            ('FONTNAME', (0, 0), (0, -1), 'Helvetica-Bold'),
-            ('FONTNAME', (2, 0), (2, 0), 'Helvetica-Bold'),
+            ('FONTNAME', (0, 0), (-1, -1), font),
+            ('FONTNAME', (0, 0), (0, -1), bold),
+            ('FONTNAME', (2, 0), (2, 0), bold),
             ('FONTSIZE', (0, 0), (-1, -1), 10),
             ('GRID', (0, 0), (-1, -1), 0.5, colors.HexColor('#dee2e6')),
             ('SPAN', (1, 1), (3, 1)) if unit_ids else ('FONTSIZE', (0, 0), (0, 0), 10),
@@ -929,6 +1265,7 @@ class QuestionExtractor:
                   Spacer(1, 14)]
 
         current_unit = object()
+        printed_figs = set()
         for idx, q in enumerate(questions, 1):
             if unit_ids and len(unit_ids) > 1 and q.unit_id != current_unit:
                 current_unit = q.unit_id
@@ -940,16 +1277,60 @@ class QuestionExtractor:
                                      ('LEFTPADDING', (0, 0), (-1, -1), 0)]))
             block = [row]
             for img_path in _image_list(q.image_paths):
-                if os.path.exists(img_path):
-                    try:
-                        block.append(Image(img_path, width=240, height=160, kind='proportional'))
-                    except Exception:
-                        pass
+                if img_path in printed_figs:        # shared stem figure: print once
+                    continue
+                printed_figs.add(img_path)
+                fig = _pdf_figure(img_path, Image)
+                if fig is not None:
+                    block.append(Spacer(1, 4))
+                    block.append(fig)
             block.append(Spacer(1, 12))
             story.append(KeepTogether(block))
 
         doc.build(story, onFirstPage=_header_footer, onLaterPages=_header_footer)
         return filename, file_path, info
+
+
+_FONT_CACHE = []
+
+
+def _pdf_fonts():
+    """(regular, bold) font names. DejaVu Sans covers maths symbols, Greek and
+    super/subscripts (∫ √ ∑ ≤ π θ x² H₂O); Helvetica would print them as boxes."""
+    if _FONT_CACHE:
+        return _FONT_CACHE[0]
+    from reportlab.pdfbase import pdfmetrics
+    from reportlab.pdfbase.ttfonts import TTFont
+    from reportlab.lib.fonts import addMapping
+    here = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'static', 'fonts')
+    try:
+        pdfmetrics.registerFont(TTFont('DejaVuSans', os.path.join(here, 'DejaVuSans.ttf')))
+        pdfmetrics.registerFont(TTFont('DejaVuSans-Bold', os.path.join(here, 'DejaVuSans-Bold.ttf')))
+        addMapping('DejaVuSans', 0, 0, 'DejaVuSans')
+        addMapping('DejaVuSans', 1, 0, 'DejaVuSans-Bold')
+        addMapping('DejaVuSans', 0, 1, 'DejaVuSans')
+        addMapping('DejaVuSans', 1, 1, 'DejaVuSans-Bold')
+        result = ('DejaVuSans', 'DejaVuSans-Bold')
+    except Exception:
+        result = ('Helvetica', 'Helvetica-Bold')
+    _FONT_CACHE.append(result)
+    return result
+
+
+def _pdf_figure(path, Image, max_w=380, max_h=230):
+    """A figure at its natural printed size (crops are rendered at 150 dpi),
+    shrunk to fit but never blown up."""
+    if not path or not os.path.exists(path):
+        return None
+    try:
+        pix = fitz.Pixmap(path)
+        w, h = pix.width * 72 / 150, pix.height * 72 / 150
+        scale = min(1.0, max_w / w, max_h / h)
+        img = Image(path, width=w * scale, height=h * scale)
+        img.hAlign = 'LEFT'
+        return img
+    except Exception:
+        return None
 
 
 def _image_list(raw):

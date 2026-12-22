@@ -140,13 +140,26 @@
                         <span class="badge bg-info me-1">Page {{ question.page_number }}</span>
                         <span class="badge bg-secondary me-1">{{ question.question_type }}</span>
                         {% if question.has_table %}<span class="badge bg-light text-dark border">Table</span>{% endif %}
-                        {% if question.has_image %}<span class="badge bg-light text-dark border">Diagram</span>{% endif %}
+                        {% if question.has_image %}<span class="badge bg-light text-dark border">Figure</span>{% endif %}
+                        {% if question.has_formula %}<span class="badge bg-light text-dark border">Formula</span>{% endif %}
                     </div>
                     <span class="badge bg-{{ 'success' if question.difficulty_level == 'easy' else 'warning' if question.difficulty_level == 'medium' else 'danger' }} diff-badge">
                         {{ (question.difficulty_level or 'medium').title() }}</span>
                 </div>
 
                 <div class="question-text" style="white-space: pre-line">{{ question.question_text }}</div>
+                {% set nfig = question.image_paths|figure_count %}
+                {% if nfig %}
+                <div class="q-figures mt-2">
+                    {% for i in range(nfig) %}
+                    <a href="{{ url_for('question_figure', question_id=question.id, index=i) }}" target="_blank">
+                        <img src="{{ url_for('question_figure', question_id=question.id, index=i) }}"
+                             alt="Figure {{ i + 1 }} for question {{ question.question_number }}" loading="lazy"
+                             style="max-height: 180px; max-width: 100%; background: #fff; padding: 4px; border-radius: 4px; margin-right: 6px">
+                    </a>
+                    {% endfor %}
+                </div>
+                {% endif %}
 
                 {% if can_edit %}
                 <div class="row g-2 mt-2 align-items-center small">
@@ -256,7 +269,9 @@ async function saveQuestion(card, payload) {
         const badge = card.querySelector('.diff-badge');
         badge.textContent = data.difficulty_level[0].toUpperCase() + data.difficulty_level.slice(1);
         badge.className = 'badge diff-badge bg-' + ({easy: 'success', medium: 'warning', hard: 'danger'})[data.difficulty_level];
-        status.textContent = data.unit_id ? 'manual ✓' : 'saved ✓';
+        // only unit/topic changes make the categorisation "manual"
+        const touchedUnit = 'unit_id' in payload || 'topic_id' in payload;
+        status.textContent = touchedUnit && data.unit_id ? 'manual ✓' : 'saved ✓';
     } catch (e) {
         status.textContent = '';
         alert('Could not save: ' + e.message);

@@ -1,6 +1,6 @@
 from datetime import datetime, timedelta
 from flask import (render_template, request, flash, redirect, url_for,
-                   send_file, jsonify, session, current_app, json)
+                   send_file, jsonify, session, current_app, json, abort)
 from flask_login import current_user, login_user, logout_user
 from sqlalchemy import desc, func
 import os
@@ -590,12 +590,18 @@ def _doc_status_response(document_id):
         return jsonify({'status': 'error', 'message': 'Forbidden'}), 403
 
     info = doc.get_status_info()
+    n_questions = db.session.query(func.count(Question.id)).filter(Question.document_id == doc.id).scalar() or 0
+    start, end = doc.extraction_started_at, doc.processed_at
+    elapsed = None
+    if start:
+        elapsed = max(0.0, ((end if end and end >= start else datetime.now()) - start).total_seconds())
     info.update({
         'document_id': doc.id,
         'document_title': doc.title,
         'uploaded_at': doc.uploaded_at.isoformat() if doc.uploaded_at else None,
-        'question_count': len(doc.questions) if doc.questions else 0,
-        'has_questions': bool(doc.questions),
+        'question_count': n_questions,
+        'has_questions': n_questions > 0,
+        'elapsed_seconds': round(elapsed, 1) if elapsed is not None else None,
         'total_pages': doc.total_pages,
         'processed_pages': doc.processed_pages,
         'extraction_status': doc.extraction_status,
@@ -722,15 +728,41 @@ def delete_question_document(document_id):
         flash('Not allowed.', 'error')
         return redirect(url_for('question_document_detail', document_id=document_id))
     path = doc.file_path
+    fig_dir = QuestionExtractor.figure_dir(doc.id)
     db.session.delete(doc)          # cascades to its questions
     db.session.commit()
     try:
         if path and os.path.exists(path):
             os.remove(path)
+        if os.path.isdir(fig_dir):
+            import shutil
+            shutil.rmtree(fig_dir, ignore_errors=True)
     except OSError:
         pass
     flash('Document and its questions deleted.', 'success')
     return redirect(url_for('question_documents'))
+
+
+@app.template_filter('figure_count')
+def _figure_count(raw):
+    from question_processor import _image_list
+    return len(_image_list(raw))
+
+
+@app.route('/questions/figure/<int:question_id>/<int:index>')
+@require_login
+def question_figure(question_id, index):
+    """Serve a figure cropped from the paper (only files inside the upload folder)."""
+    from question_processor import _image_list
+    q = Question.query.get_or_404(question_id)
+    paths = _image_list(q.image_paths)
+    if index >= len(paths):
+        abort(404)
+    root = os.path.realpath(app.config['UPLOAD_FOLDER'])
+    path = os.path.realpath(paths[index])
+    if not path.startswith(root + os.sep) or not os.path.isfile(path):
+        abort(404)
+    return send_file(path, mimetype='image/png', max_age=3600)
 
 
 @app.route('/api/questions/<int:question_id>/assign', methods=['POST'])
@@ -799,7 +831,10 @@ def generate_question_paper():
     is_ajax = request.headers.get('X-Requested-With') == 'XMLHttpRequest'
     is_preview = is_ajax and request.form.get('preview') == 'true'
 
-    if request.method == 'POST' and form.subject_id.data:
+    if request.method == 'GET':
+        # units/topics are loaded by JS once a subject is picked
+        form.unit_ids.choices, form.topic_ids.choices = [], []
+    elif form.subject_id.data:
         # restrict unit/topic choices to the chosen subject
         units = Unit.query.filter_by(subject_id=form.subject_id.data).all()
         form.unit_ids.choices = [(u.id, u.name) for u in units]
@@ -947,12 +982,22 @@ def add_subject():
     return redirect(url_for('manage_subjects'))
 
 
+def _flash_form_errors(form):
+    for field, errs in form.errors.items():
+        label = getattr(form, field).label.text if hasattr(form, field) else field
+        flash(f'{label}: {errs[0]}', 'error')
+
+
 @app.route('/admin/units')
 @require_admin
 def manage_units():
-    return render_template('admin/units.html',
-                           units=Unit.query.order_by(Unit.subject_id, Unit.order_index).all(),
-                           form=UnitManagementForm())
+    subjects = Subject.query.order_by(Subject.name).all()
+    q_counts = dict(db.session.query(Question.unit_id, func.count(Question.id))
+                    .filter(Question.unit_id.isnot(None)).group_by(Question.unit_id).all())
+    form = UnitManagementForm()
+    if request.args.get('subject_id', type=int):
+        form.subject_id.data = request.args.get('subject_id', type=int)
+    return render_template('admin/units.html', subjects=subjects, q_counts=q_counts, form=form)
 
 
 @app.route('/admin/units/add', methods=['POST'])
@@ -960,19 +1005,63 @@ def manage_units():
 def add_unit():
     form = UnitManagementForm()
     if form.validate_on_submit():
-        db.session.add(Unit(name=form.name.data, description=form.description.data,
+        db.session.add(Unit(name=form.name.data.strip(), description=form.description.data,
                             subject_id=form.subject_id.data, order_index=form.order_index.data))
         db.session.commit()
-        flash('Unit added!', 'success')
-    return redirect(url_for('manage_units'))
+        flash(f'Unit "{form.name.data}" added. Re-categorise this subject\'s documents to use it.',
+              'success')
+    else:
+        _flash_form_errors(form)
+    return redirect(url_for('manage_units', subject_id=form.subject_id.data))
+
+
+@app.route('/admin/units/<int:unit_id>/edit', methods=['POST'])
+@require_admin
+def edit_unit(unit_id):
+    unit = Unit.query.get_or_404(unit_id)
+    if not _csrf_ok():
+        flash('Invalid form submission.', 'error')
+    elif not (request.form.get('name') or '').strip():
+        flash('Unit name is required.', 'error')
+    else:
+        unit.name = request.form['name'].strip()[:100]
+        unit.description = request.form.get('description', '').strip()
+        unit.order_index = request.form.get('order_index', type=int) or unit.order_index
+        db.session.commit()
+        flash(f'Unit "{unit.name}" updated.', 'success')
+    return redirect(url_for('manage_units', subject_id=unit.subject_id) + f'#unit-{unit.id}')
+
+
+@app.route('/admin/units/<int:unit_id>/delete', methods=['POST'])
+@require_admin
+def delete_unit(unit_id):
+    unit = Unit.query.get_or_404(unit_id)
+    if not _csrf_ok():
+        flash('Invalid form submission.', 'error')
+        return redirect(url_for('manage_units'))
+    topic_ids = [t.id for t in unit.topics]
+    # questions stay in the bank, just uncategorised
+    Question.query.filter(db.or_(Question.unit_id == unit.id,
+                                 Question.topic_id.in_(topic_ids) if topic_ids else False)) \
+        .update({'unit_id': None, 'topic_id': None, 'unit_confidence': 0.0,
+                 'topic_confidence': 0.0}, synchronize_session=False)
+    subject_id, name = unit.subject_id, unit.name
+    db.session.delete(unit)     # cascades to topics
+    db.session.commit()
+    flash(f'Unit "{name}" and its topics deleted; its questions are now uncategorised.', 'success')
+    return redirect(url_for('manage_units', subject_id=subject_id))
 
 
 @app.route('/admin/topics')
 @require_admin
 def manage_topics():
-    return render_template('admin/topics.html',
-                           topics=Topic.query.order_by(Topic.unit_id, Topic.name).all(),
-                           form=TopicManagementForm())
+    subjects = Subject.query.order_by(Subject.name).all()
+    q_counts = dict(db.session.query(Question.topic_id, func.count(Question.id))
+                    .filter(Question.topic_id.isnot(None)).group_by(Question.topic_id).all())
+    form = TopicManagementForm()
+    if request.args.get('unit_id', type=int):
+        form.unit_id.data = request.args.get('unit_id', type=int)
+    return render_template('admin/topics.html', subjects=subjects, q_counts=q_counts, form=form)
 
 
 @app.route('/admin/topics/add', methods=['POST'])
@@ -980,10 +1069,44 @@ def manage_topics():
 def add_topic():
     form = TopicManagementForm()
     if form.validate_on_submit():
-        db.session.add(Topic(name=form.name.data, description=form.description.data,
+        db.session.add(Topic(name=form.name.data.strip(), description=form.description.data,
                              unit_id=form.unit_id.data, difficulty_level=form.difficulty_level.data))
         db.session.commit()
-        flash('Topic added!', 'success')
+        flash(f'Topic "{form.name.data}" added.', 'success')
+    else:
+        _flash_form_errors(form)
+    return redirect(url_for('manage_topics', unit_id=form.unit_id.data))
+
+
+@app.route('/admin/topics/<int:topic_id>/edit', methods=['POST'])
+@require_admin
+def edit_topic(topic_id):
+    topic = Topic.query.get_or_404(topic_id)
+    if not _csrf_ok():
+        flash('Invalid form submission.', 'error')
+    elif not (request.form.get('name') or '').strip():
+        flash('Topic name is required.', 'error')
+    else:
+        topic.name = request.form['name'].strip()[:100]
+        topic.description = request.form.get('description', '').strip()
+        db.session.commit()
+        flash(f'Topic "{topic.name}" updated.', 'success')
+    return redirect(url_for('manage_topics') + f'#topic-{topic.id}')
+
+
+@app.route('/admin/topics/<int:topic_id>/delete', methods=['POST'])
+@require_admin
+def delete_topic(topic_id):
+    topic = Topic.query.get_or_404(topic_id)
+    if not _csrf_ok():
+        flash('Invalid form submission.', 'error')
+        return redirect(url_for('manage_topics'))
+    Question.query.filter_by(topic_id=topic.id).update(
+        {'topic_id': None, 'topic_confidence': 0.0}, synchronize_session=False)
+    name = topic.name
+    db.session.delete(topic)
+    db.session.commit()
+    flash(f'Topic "{name}" deleted; its questions keep their unit.', 'success')
     return redirect(url_for('manage_topics'))
 
 
@@ -1016,7 +1139,8 @@ def manage_questions():
     if difficulty:
         q = q.filter(Question.difficulty_level == difficulty)
     if search:
-        q = q.filter(Question.question_text.ilike(f"%{search}%"))
+        q = q.filter(db.or_(Question.question_text.ilike(f"%{search}%"),
+                             Question.figure_text.ilike(f"%{search}%")))
 
     questions = q.order_by(Question.created_at.desc()).paginate(page=page, per_page=20)
     subjects = Subject.query.all()

@@ -79,7 +79,7 @@
             <!-- Status Text -->
             <!-- Status Timeline -->
             <div class="card mb-4 border-0 shadow-sm">
-                <div class="card-header bg-white border-0 py-3">
+                <div class="card-header border-0 py-3">
                     <h5 class="mb-0 fw-semibold">
                         <i data-feather="activity" class="me-2" width="20" height="20"></i>
                         Processing Steps
@@ -236,7 +236,7 @@
                 <div class="col-12 col-lg-8 mx-auto mt-4">
                     <!-- Document Info Card -->
                     <div class="card mb-4">
-                        <div class="card-header bg-white py-3">
+                        <div class="card-header py-3">
                             <h5 class="mb-0">Document Information</h5>
                         </div>
                         <div class="card-body">
@@ -249,7 +249,7 @@
                                     <li class="mb-2">
                                         <div class="d-flex align-items-center justify-content-center">
                                             <i data-feather="hash" class="me-2" width="16" height="16"></i>
-                                            <span>{{ document.file_size|filesizeformat }}</span>
+                                            <span>{{ (document.file_size or 0)|filesizeformat if document.file_size else "—" }}</span>
                                         </div>
                                     </li>
                                     <li class="mb-2">
@@ -289,7 +289,7 @@
                     
                     <!-- Help Card -->
                     <div class="card mt-4">
-                        <div class="card-header bg-white py-3 text-center">
+                        <div class="card-header py-3 text-center">
                             <h5 class="mb-0">Need Help?</h5>
                         </div>
                         <div class="card-body text-center">
@@ -320,10 +320,6 @@
 
 {% block scripts %}
 {{ super() }}
-<!-- Include Socket.IO -->
-<script src="https://cdn.socket.io/4.5.0/socket.io.min.js" 
-        integrity="sha384-7Ey4fY3H7tQZz3GVCBz8pW/6B3z0x4Z+x4Zx/GsGkXVyJ8p9AKJDw4WhcG5FEA" 
-        crossorigin="anonymous"></script>
 <script>
 //<![CDATA[
     // Status constants
@@ -338,93 +334,81 @@
     
     // Global variables
     var checkInterval = null;
-    var progress = 0;
-    var progressInterval = null;
     var elapsedTimeInterval = null;
     var documentId = '{{ document_id }}';
-    var startTime = new Date();
-    
-    // Format time in seconds to MM:SS format
+    var serverElapsed = null;      // seconds, from the server
+    var elapsedSyncedAt = null;    // when we received it
+    var running = true;
+    var failures = 0;
+
     function formatElapsedTime(seconds) {
-        try {
-            const mins = Math.floor(seconds / 60);
-            const secs = Math.floor(seconds % 60);
-            return `${mins.toString().padStart(2, '0')}:${secs.toString().padStart(2, '0')}`;
-        } catch (error) {
-            console.error('Error in formatElapsedTime:', error);
-            return '00:00';
-        }
+        const mins = Math.floor(seconds / 60);
+        const secs = Math.floor(seconds % 60);
+        return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
     }
-    
-    // Update the elapsed time display
+
+    // Elapsed time comes from the server (time since extraction really started),
+    // ticked locally between polls so the clock moves smoothly.
     function updateElapsedTime() {
-        try {
-            const now = new Date();
-            const elapsedSeconds = Math.floor((now - startTime) / 1000);
-            const elapsedTimeElement = document.getElementById('elapsedTime');
-            
-            if (!elapsedTimeElement) {
-                console.error('elapsedTime element not found');
-                return;
-            }
-            
-            const formattedTime = formatElapsedTime(elapsedSeconds);
-            console.log('Updating elapsed time:', formattedTime);
-            elapsedTimeElement.textContent = formattedTime;
-        } catch (error) {
-            console.error('Error in updateElapsedTime:', error);
-        }
+        const el = document.getElementById('elapsedTime');
+        if (!el || serverElapsed === null) return;
+        const extra = running ? (Date.now() - elapsedSyncedAt) / 1000 : 0;
+        el.textContent = formatElapsedTime(serverElapsed + extra);
     }
-    
-    /**
-     * Starts the progress animation
-     */
-    function startProgress() {
-        progressInterval = setInterval(function() {
-            if (progress < 90) {  // Don't go to 100% until we're actually done
-                progress += Math.random() * 5;
-                var progressBar = document.getElementById('extractionProgress');
-                if (progressBar) {
-                    progressBar.style.width = Math.min(progress, 90) + '%';
-                }
-            }
-        }, 500);
-    }
-    
-    // Check extraction status
+
+    // Poll the real status. Fast while running; each request waits for the
+    // previous one, so a slow server never gets a pile-up of requests.
     function checkStatus() {
-        fetch(`/questions/${documentId}/status`)
-            .then(response => response.json())
+        fetch(`/questions/${documentId}/status`, {cache: 'no-store'})
+            .then(r => { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); })
             .then(data => {
-                updateUI(data);
-                
-                // If extraction is complete or failed, stop checking
-                if (data.status === 'completed' || data.status === 'failed') {
-                    clearInterval(checkInterval);
-                    clearInterval(progressInterval);
-                    if (elapsedTimeInterval) clearInterval(elapsedTimeInterval);
-                    document.getElementById('extractionProgress').style.width = '100%';
-                    
-                    // Update the elapsed time one last time
-                    updateElapsedTime();
+                failures = 0;
+                if (data.elapsed_seconds !== null && data.elapsed_seconds !== undefined) {
+                    serverElapsed = data.elapsed_seconds;
+                    elapsedSyncedAt = Date.now();
                 }
+                updateUI(data);
+                if (data.status === 'completed' || data.status === 'failed') {
+                    running = false;
+                    if (elapsedTimeInterval) clearInterval(elapsedTimeInterval);
+                    updateElapsedTime();
+                    return;
+                }
+                checkInterval = setTimeout(checkStatus, document.hidden ? 3000 : 700);
             })
             .catch(error => {
                 console.error('Error checking status:', error);
-                showError('Failed to check extraction status. Please refresh the page.');
-                clearInterval(checkInterval);
+                if (++failures >= 5) {
+                    showError('Lost contact with the server. Please refresh the page.');
+                    return;
+                }
+                checkInterval = setTimeout(checkStatus, 2000);
             });
     }
-    
+
+    // [pending, in progress, done] wording for each step card
+    const STEP_TEXT = {
+        pageAnalysisStatus: ['Waiting to analyze document', 'Reading pages…', 'All pages read'],
+        extractionStatus: ['Waiting to extract questions', 'Finding questions, parts and marks…', 'Questions extracted'],
+        savingStatus: ['Waiting to save questions', 'Saving and assigning units…', 'Questions saved and categorised'],
+    };
+
     function updateUI(data) {
-        console.log('Status update received:', data);
         
         // Update progress bar
         const progressVal = data.progress !== undefined ? data.progress : (data.extraction_progress || 0);
         const progressBar = document.getElementById('extractionProgress');
         const progressPercent = document.getElementById('progressPercent');
         
-        if (progressBar) progressBar.style.width = `${progressVal}%`;
+        if (progressBar) {
+            progressBar.style.width = `${progressVal}%`;
+            const finished = ['completed', 'failed'].includes(data.status);
+            progressBar.classList.toggle('progress-bar-animated', !finished);
+            progressBar.classList.toggle('progress-bar-striped', !finished);
+            progressBar.classList.toggle('bg-success', data.status === 'completed');
+            progressBar.classList.toggle('bg-danger', data.status === 'failed');
+            progressBar.classList.toggle('bg-primary', !finished);
+        }
         if (progressPercent) progressPercent.textContent = `${Math.round(progressVal)}%`;
         
         // Update status text
@@ -443,6 +427,9 @@
                 card.classList.remove('in-progress', 'completed', 'failed');
                 if (isCompleted) card.classList.add('completed');
                 else if (isActive) card.classList.add('in-progress');
+                const msg = card.querySelector('.status-message');
+                const texts = STEP_TEXT[cardId];
+                if (msg && texts) msg.textContent = isCompleted ? texts[2] : isActive ? texts[1] : texts[0];
             }
             
             if (badge) {
@@ -460,12 +447,23 @@
             }
         }
 
+        // Sidebar status badge
+        const sidebarStatus = document.getElementById('sidebarStatus');
+        if (sidebarStatus) {
+            const label = {pending: 'Pending', processing: 'Processing', extracting: 'Extracting',
+                           saving: 'Saving', completed: 'Completed', failed: 'Failed'}[status] || status;
+            sidebarStatus.textContent = label;
+            sidebarStatus.className = 'badge ' + (status === 'completed' ? 'bg-success'
+                                      : status === 'failed' ? 'bg-danger' : 'bg-primary');
+        }
+
         // 1. Upload - always completed if we are on this page
         updateCardState('uploadStatus', 'uploadBadge', false, true);
         
         // 2. Page Analysis
-        const paActive = status === 'processing';
-        const paComplete = ['extracting', 'saving', 'completed'].includes(status);
+        const pagesLeft = !data.total_pages || (data.processed_pages || 0) < data.total_pages;
+        const paActive = status === 'processing' || (status === 'extracting' && pagesLeft);
+        const paComplete = ['saving', 'completed'].includes(status) || (status === 'extracting' && !pagesLeft);
         updateCardState('pageAnalysisStatus', 'pageAnalysisBadge', paActive, paComplete);
         
         // Update page counts
@@ -492,12 +490,14 @@
         }
         
         // 3. Extraction
-        const extActive = status === 'extracting';
+        const extActive = status === 'extracting' && !pagesLeft;
         const extComplete = ['saving', 'completed'].includes(status);
         updateCardState('extractionStatus', 'extractionBadge', extActive, extComplete);
         
         if (data.total_questions !== undefined || data.question_count !== undefined) {
-            const qCount = data.total_questions !== undefined ? data.total_questions : data.question_count;
+            // during a (re-)extraction the stored count is the old one — show it only when done
+            const qCount = status === 'completed'
+                ? (data.total_questions !== undefined ? data.total_questions : data.question_count) : '…';
             const qFoundElem = document.getElementById('questionsFound');
             if (qFoundElem) qFoundElem.textContent = qCount;
             const sidebarQuestions = document.getElementById('sidebarQuestions');
@@ -522,9 +522,7 @@
             const finalQCount = document.getElementById('questionCount');
             if (finalQCount) finalQCount.textContent = data.total_questions !== undefined ? data.total_questions : data.question_count;
             
-            // Stop intervals
-            clearInterval(checkInterval);
-            if (progressInterval) clearInterval(progressInterval);
+            running = false;
             if (elapsedTimeInterval) clearInterval(elapsedTimeInterval);
         } else if (status === 'failed') {
             if (errorCard) {
@@ -534,9 +532,8 @@
             }
             if (completionCard) completionCard.style.display = 'none';
             
-            // Stop intervals
-            clearInterval(checkInterval);
-            if (progressInterval) clearInterval(progressInterval);
+            running = false;
+            if (elapsedTimeInterval) clearInterval(elapsedTimeInterval);
         }
         
         // Refresh Feather icons
@@ -557,19 +554,9 @@
     
     // Start the process when the DOM is fully loaded
     document.addEventListener('DOMContentLoaded', function() {
-        console.log('DOM fully loaded, initializing...');
-        console.log('startTime initialized to:', startTime);
-        
-        startProgress();
         checkStatus();
-        checkInterval = setInterval(checkStatus, 2000); // Check every 2 seconds
-        
-        // Start updating elapsed time every second
-        console.log('Starting elapsed time updates...');
-        updateElapsedTime();
         elapsedTimeInterval = setInterval(updateElapsedTime, 1000);
-        console.log('Elapsed time interval started with ID:', elapsedTimeInterval);
-        
+
         // Initialize tooltips
         var tooltipTriggerList = [].slice.call(document.querySelectorAll('[data-bs-toggle="tooltip"]'));
         tooltipTriggerList.map(function (tooltipTriggerEl) {
@@ -590,8 +577,7 @@
     
     // Clean up on page unload
     window.addEventListener('beforeunload', function() {
-        if (checkInterval) clearInterval(checkInterval);
-        if (progressInterval) clearInterval(progressInterval);
+        if (checkInterval) clearTimeout(checkInterval);
         if (elapsedTimeInterval) clearInterval(elapsedTimeInterval);
     });
 //]]>

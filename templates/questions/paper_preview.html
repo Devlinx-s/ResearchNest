@@ -25,7 +25,7 @@
                 </tr>
                 <tr>
                     <th class="bg-light">Time Allowed</th>
-                    <td>{{ (duration_minutes // 60) }} hours{% if duration_minutes % 60 != 0 %} {{ duration_minutes % 60 }} minutes{% endif %}</td>
+                    <td>{% set h, m = duration_minutes // 60, duration_minutes % 60 %}{% if h %}{{ h }} hour{{ 's' if h != 1 }}{% endif %}{% if h and m %} {% endif %}{% if m %}{{ m }} minute{{ 's' if m != 1 }}{% endif %}</td>
                 </tr>
                 <tr>
                     <th class="bg-light">Difficulty</th>
@@ -48,7 +48,7 @@
             <li>The marks for each question are shown in brackets.</li>
             <li>Draw neat diagrams wherever necessary.</li>
             <li>Assume suitable data if necessary.</li>
-            <li>Total time: {{ (duration_minutes // 60) }} hours | Total marks: {{ total_marks }}</li>
+            <li>Total time: {% set h, m = duration_minutes // 60, duration_minutes % 60 %}{% if h %}{{ h }} hour{{ 's' if h != 1 }}{% endif %}{% if h and m %} {% endif %}{% if m %}{{ m }} minute{{ 's' if m != 1 }}{% endif %} | Total marks: {{ total_marks }}</li>
         </ol>
     </div>
 
@@ -65,6 +65,12 @@
             <div class="question-text mb-2">
                 <strong>Q{{ loop.index }}.</strong> <span style="white-space: pre-line">{{ question.question_text }}</span>
             </div>
+            {% for i in range(question.image_paths|figure_count) %}
+            <div class="mb-2">
+                <img src="{{ url_for('question_figure', question_id=question.id, index=i) }}"
+                     alt="Question figure" style="max-height: 220px; max-width: 70%">
+            </div>
+            {% endfor %}
             {% if question.marks %}
             <div class="text-end fw-bold">[{{ question.marks }} mark{{ 's' if question.marks != 1 }}]</div>
             {% endif %}
@@ -130,4 +136,16 @@
 .question-paper-preview table tr:hover {
     background-color: #f1f5f9;
 }
+.question-paper-preview,
+.question-paper-preview .table,
+.question-paper-preview .table td,
+.question-paper-preview .table th {
+    --bs-table-bg: #fff;
+    --bs-table-color: #212529;
+    background-color: #fff;
+    color: #212529;
+}
+.question-paper-preview .table th,
+.question-paper-preview .bg-light { background-color: #f1f5f9 !important; color: #1e293b; }
+.question-paper-preview .text-muted { color: #6c757d !important; }
 </style>

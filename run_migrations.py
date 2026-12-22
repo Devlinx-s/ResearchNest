@@ -23,6 +23,7 @@ _ADD_COLUMNS = [
     ('questions', 'question_number', 'VARCHAR(10)'),
     ('questions', 'has_table', 'BOOLEAN DEFAULT 0'),
     ('questions', 'section', 'VARCHAR(255)'),
+    ('questions', 'figure_text', 'TEXT'),
     ('questions', 'topic_confidence', 'FLOAT DEFAULT 0.0'),
     ('questions', 'unit_confidence', 'FLOAT DEFAULT 0.0'),
     ('question_documents', 'extraction_progress', 'INTEGER DEFAULT 0'),
