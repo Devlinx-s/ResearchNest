@@ -16,72 +16,76 @@
         </div>
     </div>
 
-    <!-- Filter Section -->
-    <div class="card mb-4">
-        <div class="card-body">
-            <form method="GET" class="row g-3">
-                <div class="col-md-4">
-                    <select name="subject_id" class="form-select">
-                        <option value="">All Subjects</option>
-                        {% for subject in subjects %}
-                        <option value="{{ subject.id }}" {{ 'selected' if request.args.get('subject_id', type=int) == subject.id }}>
-                            {{ subject.code }} - {{ subject.name }}
-                        </option>
-                        {% endfor %}
-                    </select>
-                </div>
-                <div class="col-md-2">
-                    <button type="submit" class="btn btn-outline-primary">Filter</button>
-                </div>
-            </form>
-        </div>
-    </div>
+    <!-- Filter -->
+    <form method="GET" class="d-flex flex-wrap gap-2 align-items-center mb-3">
+        <select name="subject_id" class="form-select form-select-sm" style="max-width: 360px" onchange="this.form.submit()" aria-label="Filter by subject">
+            <option value="">All subjects</option>
+            {% for subject in subjects %}
+            <option value="{{ subject.id }}" {{ 'selected' if request.args.get('subject_id', type=int) == subject.id }}>
+                {{ subject.code }} – {{ subject.name }}
+            </option>
+            {% endfor %}
+        </select>
+        <noscript><button type="submit" class="btn btn-sm btn-outline-primary">Filter</button></noscript>
+        <span class="text-muted small ms-auto">{{ documents.total }} document{{ 's' if documents.total != 1 }}</span>
+    </form>
 
-    <!-- Documents List -->
     {% if documents.items %}
-    <div class="row">
-        {% for document in documents.items %}
-        <div class="col-md-6 col-lg-4 mb-4">
-            <div class="card h-100">
-                <div class="card-header d-flex justify-content-between align-items-center">
-                    <small class="text-muted">{{ document.subject.code }}</small>
-                    <span class="badge bg-{{ 'success' if document.extraction_status == 'completed' else 'warning' if document.extraction_status == 'extracting' else 'secondary' }}">
-                        {{ document.extraction_status.title() }}
-                    </span>
-                </div>
-                <div class="card-body">
-                    <h6 class="card-title">{{ document.title }}</h6>
-                    <p class="card-text text-muted small">
-                        <i data-feather="book" class="me-1"></i>{{ document.subject.name }}<br>
-                        <i data-feather="calendar" class="me-1"></i>{{ document.academic_year or 'N/A' }}
-                        {% if document.semester %} - Semester {{ document.semester }}{% endif %}<br>
-                        <i data-feather="file" class="me-1"></i>{{ document.document_type.replace('_', ' ').title() }}<br>
-                        <i data-feather="help-circle" class="me-1"></i>{{ document.total_questions }} questions
-                    </p>
-                </div>
-                <div class="card-footer">
-                    <div class="d-flex justify-content-between align-items-center">
-                        <small class="text-muted">
-                            {{ document.uploaded_at.strftime('%Y-%m-%d') }}
-                        </small>
-                        <div class="btn-group btn-group-sm">
-                            <a href="{{ url_for('question_document_detail', document_id=document.id) }}" class="btn btn-outline-primary">
-                                <i data-feather="eye" class="me-1"></i>View
-                            </a>
-                            <a href="{{ url_for('download_question_document', document_id=document.id) }}" class="btn btn-outline-secondary">
-                                <i data-feather="download" class="me-1"></i>Download
-                            </a>
-                        </div>
-                    </div>
-                </div>
-            </div>
+    <div class="card">
+        <div class="table-responsive">
+            <table class="table table-hover align-middle mb-0">
+                <thead>
+                    <tr>
+                        <th class="ps-3">Document</th>
+                        <th>Session</th>
+                        <th class="text-end">Pages</th>
+                        <th class="text-end">Questions</th>
+                        <th>Status</th>
+                        <th>Uploaded</th>
+                        <th class="text-end pe-3">Actions</th>
+                    </tr>
+                </thead>
+                <tbody>
+                {% for document in documents.items %}
+                {% set st = document.extraction_status %}
+                <tr>
+                    <td class="ps-3">
+                        <a href="{{ url_for('question_document_detail', document_id=document.id) }}" class="fw-semibold text-decoration-none">{{ document.title }}</a>
+                        <div class="small text-muted"><span class="badge bg-secondary me-1">{{ document.subject.code }}</span>{{ document.subject.name }}
+                            · {{ document.document_type.replace('_', ' ').title() }}</div>
+                    </td>
+                    <td class="small">{{ document.academic_year or '—' }}{% if document.semester %}<br><span class="text-muted">Semester {{ document.semester }}</span>{% endif %}</td>
+                    <td class="text-end">{{ document.total_pages or '—' }}</td>
+                    <td class="text-end">
+                        {{ document.total_questions or 0 }}
+                        {% if uncat.get(document.id) %}
+                        <div><a href="{{ url_for('question_document_detail', document_id=document.id) }}" class="badge bg-warning text-dark text-decoration-none" title="Questions without a unit">{{ uncat[document.id] }} need a unit</a></div>
+                        {% endif %}
+                    </td>
+                    <td>
+                        {% if st == 'completed' %}<span class="badge bg-success">Completed</span>
+                        {% elif st == 'failed' %}<span class="badge bg-danger" title="{{ document.extraction_message }}">Failed</span>
+                        {% elif st in ('processing', 'extracting', 'saving') %}
+                            <a href="{{ url_for('question_extraction_status', document_id=document.id) }}" class="badge bg-primary text-decoration-none">Extracting {{ document.extraction_progress or 0 }}%</a>
+                        {% else %}<span class="badge bg-secondary">{{ st.title() }}</span>{% endif %}
+                    </td>
+                    <td class="small text-nowrap">{{ document.uploaded_at.strftime('%d %b %Y') }}</td>
+                    <td class="text-end pe-3 text-nowrap">
+                        <a href="{{ url_for('question_document_detail', document_id=document.id) }}" class="btn btn-sm btn-outline-primary" title="View questions">
+                            <i data-feather="eye" class="feather-sm"></i><span class="d-none d-xl-inline ms-1">View</span></a>
+                        <a href="{{ url_for('download_question_document', document_id=document.id) }}" class="btn btn-sm btn-outline-secondary" title="Download PDF">
+                            <i data-feather="download" class="feather-sm"></i></a>
+                    </td>
+                </tr>
+                {% endfor %}
+                </tbody>
+            </table>
         </div>
-        {% endfor %}
     </div>
 
     <!-- Pagination -->
     {% if documents.pages > 1 %}
-    <nav aria-label="Documents pagination">
+    <nav aria-label="Documents pagination" class="mt-3">
         <ul class="pagination justify-content-center">
             {% if documents.has_prev %}
             <li class="page-item">

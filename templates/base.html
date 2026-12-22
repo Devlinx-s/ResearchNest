@@ -156,7 +156,26 @@
     
     <!-- Initialize Feather Icons -->
     <script>
-        feather.replace();
+        // Some pages use Font Awesome class names (fas fa-*), but only Feather is
+        // loaded: map them onto Feather icons so those buttons aren't blank.
+        (function () {
+            var MAP = {plus: 'plus', search: 'search', filter: 'filter', sync: 'refresh-cw', edit: 'edit-2',
+                       trash: 'trash-2', upload: 'upload', 'check-circle': 'check-circle', 'file-alt': 'file-text',
+                       spinner: 'loader', 'exclamation-circle': 'alert-circle', 'question-circle': 'help-circle',
+                       save: 'save', times: 'x', 'arrow-left': 'arrow-left', image: 'image', download: 'download',
+                       eye: 'eye', cog: 'settings', list: 'list', book: 'book', info: 'info'};
+            document.querySelectorAll('i.fas, i.far, i.fa').forEach(function (el) {
+                var name = null;
+                el.classList.forEach(function (c) {
+                    if (c.indexOf('fa-') === 0 && MAP[c.slice(3)]) name = MAP[c.slice(3)];
+                });
+                if (name && !el.hasAttribute('data-feather')) {
+                    el.setAttribute('data-feather', name);
+                    el.classList.add('feather-sm');
+                }
+            });
+        })();
+        if (window.feather) feather.replace();
     </script>
     
     {% block scripts %}{% endblock %}

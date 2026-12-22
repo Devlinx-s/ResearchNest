@@ -94,7 +94,15 @@
                     {% for question in questions.items %}
                     <tr>
                         <td>{{ question.id }}</td>
-                        <td>{{ question.question_text|truncate(50) }}</td>
+                        {% set stem, _, own = question.question_text.rpartition('\n') %}
+                        <td style="min-width: 280px">
+                            <div class="q-own">{{ own|truncate(110) }}</div>
+                            <div class="q-stem-hint">
+                                {% if question.question_number %}Q{{ question.question_number }}{% endif %}
+                                {% if question.document %} · {{ question.document.title|truncate(30) }}{% endif %}
+                                {% if stem %} · {{ stem|truncate(60) }}{% endif %}
+                            </div>
+                        </td>
                         <td>{{ question.question_type|title }}</td>
                         <td>{{ question.unit.name|truncate(20) if question.unit else '-' }}</td>
                         <td>{{ question.topic.name|truncate(20) if question.topic else '-' }}</td>
@@ -105,7 +113,7 @@
                         </td>
                         <td>{{ question.marks }}</td>
                         <td>
-                            <div class="btn-group btn-group-sm">
+                            <div class="btn-group btn-group-sm table-actions">
                                 <a href="{{ url_for('edit_question', question_id=question.id) }}" 
                                    class="btn btn-outline-primary" title="Edit">
                                     <i class="fas fa-edit"></i>
@@ -117,6 +125,7 @@
                                 <form id="delete-form-{{ question.id }}" 
                                       action="{{ url_for('delete_question', question_id=question.id) }}" 
                                       method="POST" style="display: none;">
+                                    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
                                 </form>
                             </div>
                         </td>

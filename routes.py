@@ -124,11 +124,32 @@ def index():
                           .filter_by(status='approved')
                           .order_by(desc(ResearchPaper.download_count))
                           .limit(5).all())
+        # question bank overview
+        q_total = db.session.query(func.count(Question.id)).scalar() or 0
+        q_uncat = db.session.query(func.count(Question.id)).filter(Question.unit_id.is_(None)).scalar() or 0
+        n_docs = db.session.query(func.count(QuestionDocument.id)).scalar() or 0
+        per_subject = dict(db.session.query(QuestionDocument.subject_id, func.count(Question.id))
+                           .join(Question, Question.document_id == QuestionDocument.id)
+                           .group_by(QuestionDocument.subject_id).all())
+        units_per_subject = dict(db.session.query(Unit.subject_id, func.count(Unit.id))
+                                 .group_by(Unit.subject_id).all())
+        subject_stats = sorted(
+            [{'subject': sub, 'questions': per_subject.get(sub.id, 0), 'units': units_per_subject.get(sub.id, 0)}
+             for sub in Subject.query.order_by(Subject.code).all()],
+            key=lambda r: (-r['questions'], r['subject'].code))
+        gen_q = GeneratedQuestionPaper.query
+        if not current_user.is_admin:
+            gen_q = gen_q.filter_by(generated_by=current_user.id)
+        recent_generated = gen_q.order_by(desc(GeneratedQuestionPaper.generated_at)).limit(5).all()
         return render_template('index.html',
                                recent_papers=recent_papers,
                                popular_papers=popular_papers,
                                total_papers=total_papers,
-                               total_downloads=total_downloads)
+                               total_downloads=total_downloads,
+                               q_total=q_total, q_uncat=q_uncat, n_docs=n_docs,
+                               n_generated=gen_q.count(),
+                               subject_stats=subject_stats,
+                               recent_generated=recent_generated)
     return render_template('index.html')
 
 
@@ -508,8 +529,12 @@ def question_documents():
         q = q.filter_by(subject_id=subject_id)
     docs = q.order_by(desc(QuestionDocument.uploaded_at)).paginate(
         page=page, per_page=10, error_out=False)
-    subjects = Subject.query.all()
-    return render_template('questions/list.html', documents=docs, subjects=subjects)
+    subjects = Subject.query.order_by(Subject.code).all()
+    ids = [d.id for d in docs.items]
+    uncat = dict(db.session.query(Question.document_id, func.count(Question.id))
+                 .filter(Question.document_id.in_(ids), Question.unit_id.is_(None))
+                 .group_by(Question.document_id).all()) if ids else {}
+    return render_template('questions/list.html', documents=docs, subjects=subjects, uncat=uncat)
 
 
 # ---- background task ----------------------------------------------------
@@ -860,11 +885,15 @@ def generate_question_paper():
                 if not questions:
                     return jsonify({'error': _no_questions_message(form.subject_id.data, unit_ids),
                                     'info': info}), 422
+                from question_processor import paper_layout, duration_text
+                sel_units = (Unit.query.filter(Unit.id.in_(unit_ids)).order_by(Unit.order_index).all()
+                             if unit_ids else [])
                 html = render_template(
                     'questions/paper_preview.html',
                     title=form.title.data, subject=db.session.get(Subject, form.subject_id.data),
-                    units=Unit.query.filter(Unit.id.in_(unit_ids)).order_by(Unit.order_index).all()
-                    if unit_ids else None,
+                    units=sel_units or None,
+                    layout=paper_layout(questions, by_unit=len(sel_units) > 1),
+                    duration_label=duration_text(form.duration_minutes.data or 180),
                     questions=questions, total_marks=info['selected_marks'],
                     duration_minutes=form.duration_minutes.data,
                     difficulty_distribution=dist, info=info, now=datetime.now())
@@ -953,7 +982,8 @@ def my_generated_papers():
     papers = (GeneratedQuestionPaper.query
               .filter_by(generated_by=current_user.id)
               .order_by(desc(GeneratedQuestionPaper.generated_at)).all())
-    return render_template('questions/my_generated.html', papers=papers)
+    unit_names = {u.id: u.name for u in Unit.query.all()}
+    return render_template('questions/my_generated.html', papers=papers, unit_names=unit_names)
 
 
 # ---------------------------------------------------------------------------
@@ -1236,6 +1266,9 @@ def edit_question(question_id):
 @require_admin
 def delete_question(question_id):
     question = Question.query.get_or_404(question_id)
+    if not _csrf_ok():
+        flash('Your session expired — please try again.', 'error')
+        return redirect(url_for('manage_questions'))
     try:
         db.session.delete(question)
         db.session.commit()

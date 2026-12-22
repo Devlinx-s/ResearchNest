@@ -297,3 +297,16 @@ footer {
 ::-webkit-scrollbar-thumb:hover {
     background: var(--bs-secondary);
 }
+
+
+/* ---- shared UI helpers ---------------------------------------------------- */
+.feather-sm { width: 16px; height: 16px; vertical-align: -3px; }
+.stat-card { transition: transform .15s ease, box-shadow .15s ease; color: inherit; }
+.stat-card:hover { transform: translateY(-2px); box-shadow: 0 .5rem 1rem rgba(0,0,0,.25); }
+.stat-icon { width: 46px; height: 46px; border-radius: 12px; display: flex; align-items: center;
+             justify-content: center; flex-shrink: 0; }
+.stat-value { font-size: 1.6rem; font-weight: 700; line-height: 1.1; }
+.stat-label { font-size: .85rem; color: var(--bs-secondary-color, #9aa4b2); }
+.q-own { font-weight: 500; }
+.q-stem-hint { font-size: .8rem; color: var(--bs-secondary-color, #9aa4b2); }
+.table-actions .btn { padding: .2rem .45rem; }

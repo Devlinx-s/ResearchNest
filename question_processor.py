@@ -268,7 +268,7 @@ class PDFQuestionExtractor:
                         'rect': fitz.Rect(x0, ln['y0'], x1, ln['y1'])})
         return out
 
-    def _page_graphics(self, page, idx, skip_xrefs):
+    def _page_graphics(self, page, idx, skip_xrefs, vlines=()):
         """Figure regions on a page: raster images + clusters of vector drawings."""
         W, H = page.rect.width, page.rect.height
         items = []   # [rect, raster, filled, is_horizontal_rule]
@@ -334,7 +334,15 @@ class PDFQuestionExtractor:
                 continue
             if only_rules:                                  # header rules / answer lines
                 continue
-            if not raster and (rect.width < 40 or rect.height < 25 or n < 2) and not filled:
+            if not raster and n < 2 and not filled and rect.width >= 40 and rect.height >= 25:
+                # a lone rectangle: keep it only as a "word box" — a few short lines,
+                # no question numbers or marks inside (empty answer boxes are dropped)
+                inside = [l['text'] for l in vlines if rect.contains(l['rect'])]
+                if not (0 < len(inside) <= 8 and not any(
+                        _MARKS.search(t) or _LETTER.match(t) or (_TOP.match(t) and len(t) > 3)
+                        or len(t.split()) > 12 for t in inside)):
+                    continue
+            elif not raster and (rect.width < 40 or rect.height < 25 or n < 2) and not filled:
                 continue                                    # empty answer box / tick box / stray line
             if not raster and area < 2000:
                 continue
@@ -349,7 +357,7 @@ class PDFQuestionExtractor:
         for idx, page in enumerate(self.doc):
             pno = idx + 1
             vlines = self._visual_lines(page)
-            graphics = self._page_graphics(page, idx, skip_xrefs)
+            graphics = self._page_graphics(page, idx, skip_xrefs, vlines)
             self.text_chars += sum(len(l['text']) for l in vlines)
 
             page_items = []
@@ -380,6 +388,11 @@ class PDFQuestionExtractor:
                 line = re.sub(r'\s+', ' ', _DOTS.sub(' ', raw)).strip()
                 if not line or (had_dots and len(line.split()) <= 2 and not _MARKS.search(line)):
                     continue
+                if had_dots:
+                    # dots inside a sentence are a gap to fill in, not an answer line
+                    line = re.sub(r'\s+', ' ', _DOTS.sub(' ______ ', raw)).strip()
+                    line = re.sub(r'(?:\s*______)+\s*(\[\s*\d+[^\]]*\]|\(\s*\d+\s*marks?\s*\))?\s*$',
+                                  lambda m: (' ' + m.group(1)) if m.group(1) else '', line).strip()
                 page_items.append((l['rect'].y0, 1, ('text', pno, line, raw, l['scripted'])))
             items.extend(it[2] for it in sorted(page_items, key=lambda x: (x[0], x[1])))
             self._progress(idx, f"Reading page {pno}/{self.total_pages}…")
@@ -1182,8 +1195,9 @@ class QuestionExtractor:
         from reportlab.lib import colors
         from reportlab.lib.pagesizes import A4
         from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
-        from reportlab.platypus import (Image, KeepTogether, Paragraph, SimpleDocTemplate,
-                                        Spacer, Table, TableStyle)
+        from reportlab.pdfgen.canvas import Canvas
+        from reportlab.platypus import (CondPageBreak, Image, KeepTogether, Paragraph,
+                                        SimpleDocTemplate, Spacer, Table, TableStyle)
         from models import Subject, Unit
 
         difficulty_distribution = difficulty_distribution or {'easy': 0.3, 'medium': 0.5, 'hard': 0.2}
@@ -1200,95 +1214,307 @@ class QuestionExtractor:
         file_path = os.path.join(out_dir, filename)
 
         font, bold = _pdf_fonts()
-        styles = getSampleStyleSheet()
-        for st in styles.byName.values():
-            if hasattr(st, 'fontName'):
-                st.fontName = bold if 'Bold' in st.fontName or st.name.startswith('Heading') else font
-        title_style = ParagraphStyle('QTitle', parent=styles['Heading1'], fontSize=17,
-                                     alignment=1, spaceAfter=4)
-        sub_style = ParagraphStyle('QSub', parent=styles['Heading3'], alignment=1,
-                                   textColor=colors.HexColor('#555555'), spaceAfter=10)
-        unit_style = ParagraphStyle('QUnit', parent=styles['Heading3'], spaceBefore=10,
-                                    textColor=colors.HexColor('#2c3e50'))
-        q_style = ParagraphStyle('QBody', parent=styles['Normal'], fontSize=11, leading=15)
-        m_style = ParagraphStyle('QMarks', parent=q_style, alignment=2,
-                                 textColor=colors.HexColor('#555555'))
+        units = (Unit.query.filter(Unit.id.in_(unit_ids)).order_by(Unit.order_index).all()
+                 if unit_ids else [])
+        layout = paper_layout(questions, by_unit=len(units) > 1)
+        dur_text = duration_text(duration_minutes or 180)
+        title = title or 'Question Paper'
+
+        INK, MUTED, RULE = colors.HexColor('#111111'), colors.HexColor('#555555'), colors.HexColor('#999999')
+        PAGE_W, PAGE_H = A4
+        LM = RM = 50
+        WIDTH = PAGE_W - LM - RM                    # 495pt
+        C_NUM, C_LBL, C_MRK = 26, 24, 46
+        C_TXT = WIDTH - C_NUM - C_LBL - C_MRK
+        C_SUB = 30                                  # (iii) label inside a part
+
+        def style(name, **kw):
+            base = dict(fontName=font, fontSize=11, leading=15, textColor=INK)
+            base.update(kw)
+            return ParagraphStyle(name, **base)
+
+        st_brand = style('brand', fontName=bold, fontSize=9, textColor=MUTED, alignment=1, leading=12)
+        st_title = style('title', fontName=bold, fontSize=18, leading=23, alignment=1, spaceAfter=2)
+        st_sub = style('sub', fontSize=12, leading=16, alignment=1, textColor=MUTED)
+        st_cell = style('cell', fontSize=10, leading=13)
+        st_cellb = style('cellb', fontName=bold, fontSize=10, leading=13)
+        st_instr = style('instr', fontSize=10, leading=14)
+        st_sect = style('sect', fontName=bold, fontSize=12, leading=16, spaceBefore=6)
+        st_num = style('num', fontName=bold)
+        st_txt = style('txt')
+        st_mrk = style('mrk', alignment=2, textColor=INK)
+        st_total = style('total', fontName=bold, fontSize=10, alignment=2, textColor=MUTED)
+        st_end = style('end', fontName=bold, fontSize=10, alignment=1, textColor=MUTED)
+
+        def P(text, st):
+            return Paragraph(escape(text).replace('\n', '<br/>'), st)
 
         logo = os.path.join(current_app.static_folder, 'img', 'researchnest-logo.png')
+        code = subject.code if subject else ''
 
-        def _header_footer(canvas, doc):
-            canvas.saveState()
-            canvas.setFont(bold, 9)
-            canvas.setFillColor(colors.HexColor('#3498db'))
-            canvas.drawString(50, A4[1] - 40, subject.name if subject else "ResearchNest")
-            canvas.drawRightString(A4[0] - 50, A4[1] - 40, f"Page {canvas.getPageNumber()}")
-            canvas.setStrokeColor(colors.HexColor('#3498db'))
-            canvas.line(50, A4[1] - 48, A4[0] - 50, A4[1] - 48)
-            if os.path.exists(logo):
-                try:
-                    canvas.drawImage(logo, A4[0] / 2 - 28, 22, width=56, height=20,
-                                     preserveAspectRatio=True, mask='auto')
-                except Exception:
-                    pass
-            canvas.setFont(font, 8)
-            canvas.setFillColor(colors.grey)
-            canvas.drawString(50, 30, "ResearchNest Question Bank")
-            canvas.drawRightString(A4[0] - 50, 30, datetime.now().strftime('%Y-%m-%d'))
-            canvas.restoreState()
+        class NumberedCanvas(Canvas):
+            """Two-pass canvas so every page can say "Page x of y"."""
+            def __init__(self, *a, **k):
+                super().__init__(*a, **k)
+                self._pages = []
 
-        doc = SimpleDocTemplate(file_path, pagesize=A4, topMargin=70, bottomMargin=60,
-                                leftMargin=50, rightMargin=50, title=title or 'Question Paper')
-        story = [Paragraph(escape(title or 'Question Paper'), title_style)]
+            def showPage(self):
+                self._pages.append(dict(self.__dict__))
+                self._startPage()
+
+            def save(self):
+                total = len(self._pages)
+                for state in self._pages:
+                    self.__dict__.update(state)
+                    self._decorate(total)
+                    super().showPage()
+                super().save()
+
+            def _decorate(self, total):
+                n = self._pageNumber
+                self.saveState()
+                if n > 1:
+                    self.setFont(font, 8.5)
+                    self.setFillColor(MUTED)
+                    self.drawString(LM, PAGE_H - 36, f"{code}  {title}".strip())
+                    self.drawRightString(PAGE_W - RM, PAGE_H - 36, f"Page {n} of {total}")
+                    self.setStrokeColor(RULE)
+                    self.setLineWidth(0.5)
+                    self.line(LM, PAGE_H - 42, PAGE_W - RM, PAGE_H - 42)
+                self.setFont(font, 8.5)
+                self.setFillColor(MUTED)
+                self.drawCentredString(PAGE_W / 2, 28, f"Page {n} of {total}")
+                if n < total:
+                    self.drawRightString(PAGE_W - RM, 28, "Turn over ▸")
+                self.restoreState()
+
+        doc = SimpleDocTemplate(file_path, pagesize=A4, topMargin=56, bottomMargin=50,
+                                leftMargin=LM, rightMargin=RM, title=title,
+                                author='ResearchNest Question Bank')
+
+        # ---- cover block ------------------------------------------------------
+        story = []
+        if os.path.exists(logo):
+            try:
+                img = Image(logo, width=90, height=30, kind='proportional')
+                story.append(img)
+            except Exception:
+                pass
+        story += [P('RESEARCHNEST QUESTION BANK', st_brand), Spacer(1, 8),
+                  P(title, st_title)]
         if subject:
-            story.append(Paragraph(escape(f"{subject.code} – {subject.name}"), sub_style))
+            story.append(P(f"{subject.code} – {subject.name}", st_sub))
+        story.append(Spacer(1, 12))
 
-        dur = duration_minutes or 180
-        meta = [['Total Marks', str(paper_marks), 'Time Allowed',
-                 f"{dur // 60} h {dur % 60:02d} min" if dur % 60 else f"{dur // 60} hours"]]
-        if unit_ids:
-            names = ', '.join(u.name for u in Unit.query.filter(Unit.id.in_(unit_ids))
-                              .order_by(Unit.order_index).all())
-            meta.append(['Units', Paragraph(escape(names), q_style), '', ''])
-        tbl = Table(meta, colWidths=[85, 180, 85, 145])
-        tbl.setStyle(TableStyle([
-            ('FONTNAME', (0, 0), (-1, -1), font),
-            ('FONTNAME', (0, 0), (0, -1), bold),
-            ('FONTNAME', (2, 0), (2, 0), bold),
-            ('FONTSIZE', (0, 0), (-1, -1), 10),
-            ('GRID', (0, 0), (-1, -1), 0.5, colors.HexColor('#dee2e6')),
-            ('SPAN', (1, 1), (3, 1)) if unit_ids else ('FONTSIZE', (0, 0), (0, 0), 10),
+        n_q = len(layout['groups'])
+        info_tbl = Table([[P('Time allowed', st_cellb), P(dur_text, st_cell),
+                           P('Total marks', st_cellb), P(str(paper_marks), st_cell),
+                           P('Questions', st_cellb), P(str(n_q), st_cell)]],
+                         colWidths=[96, 120, 90, 40, 78, 71])
+        info_tbl.setStyle(TableStyle([
+            ('LINEABOVE', (0, 0), (-1, 0), 1.2, INK), ('LINEBELOW', (0, 0), (-1, 0), 1.2, INK),
             ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
-        ]))
-        story += [tbl, Spacer(1, 12),
-                  Paragraph("<b>Instructions:</b> Answer <b>all</b> questions. "
-                            "The marks for each question are shown in brackets.", styles['Italic']),
-                  Spacer(1, 14)]
+            ('TOPPADDING', (0, 0), (-1, -1), 6), ('BOTTOMPADDING', (0, 0), (-1, -1), 6)]))
+        story += [info_tbl, Spacer(1, 10)]
 
-        current_unit = object()
-        printed_figs = set()
-        for idx, q in enumerate(questions, 1):
-            if unit_ids and len(unit_ids) > 1 and q.unit_id != current_unit:
-                current_unit = q.unit_id
-                story.append(Paragraph(escape(q.unit.name if q.unit else 'General'), unit_style))
-            body = escape(q.question_text).replace('\n', '<br/>')
-            row = Table([[Paragraph(f"<b>Q{idx}.</b> {body}", q_style),
-                          Paragraph(f"[{q.marks}]", m_style)]], colWidths=[445, 50])
-            row.setStyle(TableStyle([('VALIGN', (0, 0), (-1, -1), 'TOP'),
-                                     ('LEFTPADDING', (0, 0), (-1, -1), 0)]))
-            block = [row]
-            for img_path in _image_list(q.image_paths):
-                if img_path in printed_figs:        # shared stem figure: print once
-                    continue
-                printed_figs.add(img_path)
-                fig = _pdf_figure(img_path, Image)
-                if fig is not None:
-                    block.append(Spacer(1, 4))
-                    block.append(fig)
-            block.append(Spacer(1, 12))
-            story.append(KeepTogether(block))
+        cand = Table([[P('Candidate name', st_cellb), '', P('Registration no.', st_cellb), '']],
+                     colWidths=[110, 175, 115, 95], rowHeights=[26])
+        cand.setStyle(TableStyle([
+            ('BOX', (0, 0), (-1, -1), 0.6, RULE), ('INNERGRID', (0, 0), (-1, -1), 0.6, RULE),
+            ('BACKGROUND', (0, 0), (0, 0), colors.HexColor('#f2f2f2')),
+            ('BACKGROUND', (2, 0), (2, 0), colors.HexColor('#f2f2f2')),
+            ('VALIGN', (0, 0), (-1, -1), 'MIDDLE')]))
+        story += [cand, Spacer(1, 12)]
 
-        doc.build(story, onFirstPage=_header_footer, onLaterPages=_header_footer)
+        instructions = ['Answer <b>all</b> questions.',
+                        'Write your answers in the answer booklet provided.',
+                        'The number of marks is given in brackets [ ] at the end of each part.',
+                        'Draw clear, labelled diagrams where they help your answer.']
+        if layout['sections']:
+            instructions.insert(1, f"This paper has {len(layout['sections'])} sections.")
+        instr = Table([[Paragraph('<b>INSTRUCTIONS</b>', st_instr)]] +
+                      [[Paragraph(f"{i}.&nbsp;&nbsp;{t}", st_instr)] for i, t in enumerate(instructions, 1)],
+                      colWidths=[WIDTH])
+        instr.setStyle(TableStyle([
+            ('BOX', (0, 0), (-1, -1), 0.8, INK),
+            ('LEFTPADDING', (0, 0), (-1, -1), 10),
+            ('TOPPADDING', (0, 0), (-1, 0), 7), ('BOTTOMPADDING', (0, -1), (-1, -1), 8),
+            ('TOPPADDING', (0, 1), (-1, -1), 1), ('BOTTOMPADDING', (0, 0), (-1, -2), 1)]))
+        story += [instr, Spacer(1, 18)]
+
+        # ---- questions --------------------------------------------------------
+        def fig_flow(path):
+            return _pdf_figure(path, Image, max_w=C_LBL + C_TXT - 6, max_h=240)
+
+        def q_table(g):
+            rows, cmds = [], [('VALIGN', (0, 0), (-1, -1), 'TOP'),
+                              ('LEFTPADDING', (0, 0), (-1, -1), 0),
+                              ('RIGHTPADDING', (0, 0), (-1, -1), 0),
+                              ('TOPPADDING', (0, 0), (-1, -1), 0),
+                              ('BOTTOMPADDING', (0, 0), (-1, -1), 5)]
+
+            def span_row(cell):
+                rows.append(['', cell, '', ''])
+                cmds.append(('SPAN', (1, len(rows) - 1), (2, len(rows) - 1)))
+
+            parts = g['parts']
+            items = g['items']
+            single = len(parts) == 1
+
+            def figs_rows(figs, in_part):
+                for f in figs:
+                    fl = fig_flow(f['path'])
+                    if fl is not None:
+                        if in_part:
+                            rows.append(['', '', fl, ''])
+                        else:
+                            span_row(fl)
+
+            if g['stem']:
+                rows.append([P(str(g['number']), st_num), P(g['stem'], st_txt), '', ''])
+                cmds.append(('SPAN', (1, 0), (2, 0)))
+            figs_rows(g['stem_figs'], False)
+            for item in items:
+                subs = item['subs']
+                num = P(str(g['number']), st_num) if not rows else ''
+                if single:
+                    p = subs[0]
+                    body = f"{p['lead']}\n{p['text']}" if p['lead'] else p['text']
+                    rows.append([num, P(body, st_txt), '', P(f"[{p['marks']}]", st_mrk) if p['marks'] else ''])
+                    cmds.append(('SPAN', (1, len(rows) - 1), (2, len(rows) - 1)))
+                    figs_rows(p['figs'], False)
+                elif len(subs) == 1:
+                    p = subs[0]
+                    body = f"{p['lead']}\n{p['text']}" if p['lead'] else p['text']
+                    rows.append([num, P(f"({item['label']})", st_txt), P(body, st_txt),
+                                 P(f"[{p['marks']}]", st_mrk) if p['marks'] else ''])
+                    figs_rows(p['figs'], True)
+                else:
+                    rows.append([num, P(f"({item['label']})", st_txt), P(item['lead'], st_txt), ''])
+                    for p in subs:
+                        sub = Table([[P(f"({p['label']})", st_txt), P(p['text'], st_txt)]],
+                                    colWidths=[C_SUB, C_TXT - C_SUB])
+                        sub.setStyle(TableStyle([('VALIGN', (0, 0), (-1, -1), 'TOP'),
+                                                 ('LEFTPADDING', (0, 0), (-1, -1), 0),
+                                                 ('RIGHTPADDING', (0, 0), (-1, -1), 0),
+                                                 ('TOPPADDING', (0, 0), (-1, -1), 0),
+                                                 ('BOTTOMPADDING', (0, 0), (-1, -1), 0)]))
+                        rows.append(['', '', sub, P(f"[{p['marks']}]", st_mrk) if p['marks'] else ''])
+                        figs_rows(p['figs'], True)
+            if not single:
+                rows.append(['', P(f"[Total: {g['marks']} marks]", st_total), '', ''])
+                cmds.append(('SPAN', (1, len(rows) - 1), (3, len(rows) - 1)))
+            t = Table(rows, colWidths=[C_NUM, C_LBL, C_TXT, C_MRK], splitByRow=1)
+            t.setStyle(TableStyle(cmds))
+            return t
+
+        for sec in layout['sections'] or [None]:
+            groups = sec['groups'] if sec else layout['groups']
+            if sec:
+                head = Table([[P(f"SECTION {sec['letter']}", st_sect),
+                               P(f"{sec['name']}  ·  {sec['marks']} mark{'s' if sec['marks'] != 1 else ''}", style('sn', alignment=2,
+                                 fontSize=10, textColor=MUTED, leading=16))]],
+                             colWidths=[WIDTH * 0.35, WIDTH * 0.65])
+                head.setStyle(TableStyle([('LINEBELOW', (0, 0), (-1, 0), 1, INK),
+                                          ('LEFTPADDING', (0, 0), (-1, -1), 0),
+                                          ('RIGHTPADDING', (0, 0), (-1, -1), 0),
+                                          ('VALIGN', (0, 0), (-1, -1), 'BOTTOM')]))
+                story += [CondPageBreak(120), head, Spacer(1, 10)]
+            for g in groups:
+                story.append(KeepTogether([q_table(g), Spacer(1, 14)]))
+
+        story += [Spacer(1, 10), P('END OF QUESTION PAPER', st_end)]
+        doc.build(story, canvasmaker=NumberedCanvas)
         return filename, file_path, info
+
+
+_LABELS = 'abcdefghijklmnopqrstuvwxyz'
+_ROMAN_LABELS = _ROMAN
+
+
+def duration_text(minutes: int) -> str:
+    h, m = divmod(int(minutes or 0), 60)
+    out = []
+    if h:
+        out.append(f"{h} hour{'s' if h != 1 else ''}")
+    if m:
+        out.append(f"{m} minute{'s' if m != 1 else ''}")
+    return ' '.join(out) or '0 minutes'
+
+
+def paper_layout(questions, by_unit=False):
+    """Arrange selected questions like a real paper.
+
+    Parts that came from the same question (same document, same parent stem)
+    become one numbered question: the stem printed once, the parts relabelled
+    (a), (b)… and figures shared by every part shown under the stem.
+    Returns {'groups': [...], 'sections': [...]} (sections only when by_unit).
+    """
+    groups, index = [], {}
+    for q in questions:
+        stem, _, own = (q.question_text or '').rpartition('\n')
+        stem, own = stem.strip(), own.strip()
+        root = re.match(r'\d+', q.question_number or '')
+        # parts of the same original question (same paper, same top-level number)
+        key = (q.document_id, root.group()) if q.document_id and root and \
+            (stem or q.question_number != root.group()) else None
+        figs = [{'path': p, 'qid': q.id, 'idx': i} for i, p in enumerate(_image_list(q.image_paths))]
+        g = index.get(key) if key else None
+        if g is None:
+            g = {'stem': '', 'stem_figs': [], 'parts': [], 'marks': 0,
+                 'unit': q.unit, 'unit_order': (q.unit.order_index if q.unit else 10 ** 6, q.unit_id or 0)}
+            groups.append(g)
+            if key:
+                index[key] = g
+        g['parts'].append({'q': q, 'text': own, 'full_stem': stem, 'lead': '',
+                           'marks': q.marks or 0, 'figs': figs})
+        g['marks'] += q.marks or 0
+
+    for g in groups:
+        stems = [p['full_stem'] for p in g['parts']]
+        shared = os.path.commonprefix(stems) if all(stems) else ''
+        if shared and shared not in stems:
+            # cut back to a sentence (or at least a word) boundary
+            cut = max(shared.rfind('. '), shared.rfind('? '), shared.rfind(': '))
+            shared = shared[:cut + 1] if cut > 0 else shared[:shared.rfind(' ')] if ' ' in shared else ''
+        g['stem'] = shared.strip()
+        for part in g['parts']:
+            part['lead'] = part['full_stem'][len(shared):].strip()
+        if g['stem']:
+            first = [f['path'] for f in g['parts'][0]['figs']]
+            common = [p for p in first if all(p in [f['path'] for f in part['figs']] for part in g['parts'])]
+            g['stem_figs'] = [f for f in g['parts'][0]['figs'] if f['path'] in common]
+            for part in g['parts']:
+                part['figs'] = [f for f in part['figs'] if f['path'] not in common]
+        # rebuild the nesting: consecutive parts sharing a lead become one
+        # lettered part whose lead is printed once, with (i), (ii)… sub-parts
+        items = []
+        for part in g['parts']:
+            if part['lead'] and items and items[-1]['lead'] == part['lead']:
+                items[-1]['subs'].append(part)
+            else:
+                items.append({'lead': part['lead'], 'subs': [part]})
+        for i, item in enumerate(items):
+            item['label'] = _LABELS[i] if i < len(_LABELS) else str(i + 1)
+            item['marks'] = sum(p['marks'] for p in item['subs'])
+            for j, part in enumerate(item['subs']):
+                part['label'] = _ROMAN[j] if j < len(_ROMAN) else str(j + 1)
+        g['items'] = items
+
+    sections = []
+    if by_unit:
+        groups.sort(key=lambda g: g['unit_order'])
+        for g in groups:
+            uid = g['unit_order'][1]
+            if not sections or sections[-1]['unit_id'] != uid:
+                sections.append({'unit_id': uid, 'name': g['unit'].name if g['unit'] else 'General',
+                                 'groups': [], 'marks': 0,
+                                 'letter': chr(ord('A') + len(sections)) if len(sections) < 26 else str(len(sections) + 1)})
+            sections[-1]['groups'].append(g)
+            sections[-1]['marks'] += g['marks']
+    for n, g in enumerate(groups, 1):
+        g['number'] = n
+    return {'groups': groups, 'sections': sections}
 
 
 _FONT_CACHE = []

@@ -35,10 +35,10 @@
                         {% if unit_ids %}
                             <div class="mt-1">
                                 {% for unit_id in unit_ids[:3] %}
-                                    <span class="badge bg-light text-dark me-1">Unit {{ unit_id }}</span>
+                                    <span class="badge bg-secondary me-1 mb-1">{{ unit_names.get(unit_id|int, 'Unit ' ~ unit_id) }}</span>
                                 {% endfor %}
                                 {% if unit_ids|length > 3 %}
-                                    <span class="badge bg-light text-dark">+{{ unit_ids|length - 3 }} more</span>
+                                    <span class="badge bg-secondary">+{{ unit_ids|length - 3 }} more</span>
                                 {% endif %}
                             </div>
                         {% endif %}

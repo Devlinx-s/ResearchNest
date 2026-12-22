@@ -1,151 +1,136 @@
-<!-- paper_preview.html -->
-<div class="question-paper-preview">
-    <div class="text-center mb-4">
-        <h2 class="mb-1">{{ title }}</h2>
-        <div class="text-muted mb-3">{{ subject.name }}</div>
-    </div>
-
-    <!-- Paper Metadata -->
-    <div class="mb-4">
-        <table class="table table-bordered">
-            <tbody>
-                <tr>
-                    <th class="bg-light" style="width: 30%;">Subject</th>
-                    <td>{{ subject.name }}</td>
-                </tr>
-                {% if units %}
-                <tr>
-                    <th class="bg-light">Unit(s)</th>
-                    <td>{{ units|map(attribute='name')|join(', ') }}</td>
-                </tr>
-                {% endif %}
-                <tr>
-                    <th class="bg-light">Total Marks</th>
-                    <td>{{ total_marks }}</td>
-                </tr>
-                <tr>
-                    <th class="bg-light">Time Allowed</th>
-                    <td>{% set h, m = duration_minutes // 60, duration_minutes % 60 %}{% if h %}{{ h }} hour{{ 's' if h != 1 }}{% endif %}{% if h and m %} {% endif %}{% if m %}{{ m }} minute{{ 's' if m != 1 }}{% endif %}</td>
-                </tr>
-                <tr>
-                    <th class="bg-light">Difficulty</th>
-                    <td>
-                        Easy: {{ (difficulty_distribution.easy * 100)|int }}%, 
-                        Medium: {{ (difficulty_distribution.medium * 100)|int }}%, 
-                        Hard: {{ (difficulty_distribution.hard * 100)|int }}%
-                    </td>
-                </tr>
-            </tbody>
-        </table>
-    </div>
-
-    <!-- Instructions -->
-    <div class="instructions mb-4 p-3 bg-light border-start border-primary">
-        <h5 class="mb-2">Instructions:</h5>
-        <ol class="mb-0">
-            <li>Answer all questions.</li>
-            <li>Write your answers in the answer booklet provided.</li>
-            <li>The marks for each question are shown in brackets.</li>
-            <li>Draw neat diagrams wherever necessary.</li>
-            <li>Assume suitable data if necessary.</li>
-            <li>Total time: {% set h, m = duration_minutes // 60, duration_minutes % 60 %}{% if h %}{{ h }} hour{{ 's' if h != 1 }}{% endif %}{% if h and m %} {% endif %}{% if m %}{{ m }} minute{{ 's' if m != 1 }}{% endif %} | Total marks: {{ total_marks }}</li>
-        </ol>
-    </div>
-
-    <!-- Questions -->
-    <div class="questions">
-        {% for question in questions %}
-        <div class="question mb-4">
-            {% if question.unit or question.topic %}
-            <div class="question-meta text-muted small mb-1">
-                {% if question.unit %}{{ question.unit.name }}{% if question.topic %} | {% endif %}{% endif %}
-                {% if question.topic %}{{ question.topic.name }}{% endif %}
-            </div>
+{# Mirrors the generated PDF: same grouping, numbering, sections and marks. #}
+{% macro figure(f) %}
+<div class="qp-figure"><img src="{{ url_for('question_figure', question_id=f.qid, index=f.idx) }}" alt="Figure"></div>
+{% endmacro %}
+{% macro question(g) %}
+<div class="qp-question">
+    <div class="qp-num">{{ g.number }}</div>
+    <div class="qp-body">
+        {% set single = g.parts|length == 1 %}
+        {% if g.stem %}<div class="qp-stem">{{ g.stem }}</div>{% endif %}
+        {% for f in g.stem_figs %}{{ figure(f) }}{% endfor %}
+        {% for item in g['items'] %}
+            {% if single %}
+                {% set p = item.subs[0] %}
+                <div class="qp-part qp-part-single">
+                    <span class="qp-text">{% if p.lead %}<span class="qp-lead">{{ p.lead }}</span>{% endif %}{{ p.text }}</span>
+                    {% if p.marks %}<span class="qp-marks">[{{ p.marks }}]</span>{% endif %}
+                </div>
+                {% for f in p.figs %}{{ figure(f) }}{% endfor %}
+            {% elif item.subs|length == 1 %}
+                {% set p = item.subs[0] %}
+                <div class="qp-part">
+                    <span class="qp-label">({{ item.label }})</span>
+                    <span class="qp-text">{% if p.lead %}<span class="qp-lead">{{ p.lead }}</span>{% endif %}{{ p.text }}</span>
+                    {% if p.marks %}<span class="qp-marks">[{{ p.marks }}]</span>{% endif %}
+                </div>
+                {% if p.figs %}<div class="qp-part-figs">{% for f in p.figs %}{{ figure(f) }}{% endfor %}</div>{% endif %}
+            {% else %}
+                <div class="qp-part">
+                    <span class="qp-label">({{ item.label }})</span>
+                    <span class="qp-text">{{ item.lead }}</span>
+                </div>
+                {% for p in item.subs %}
+                <div class="qp-part qp-subpart">
+                    <span class="qp-label">({{ p.label }})</span>
+                    <span class="qp-text">{{ p.text }}</span>
+                    {% if p.marks %}<span class="qp-marks">[{{ p.marks }}]</span>{% endif %}
+                </div>
+                {% if p.figs %}<div class="qp-part-figs qp-subpart">{% for f in p.figs %}{{ figure(f) }}{% endfor %}</div>{% endif %}
+                {% endfor %}
             {% endif %}
-            <div class="question-text mb-2">
-                <strong>Q{{ loop.index }}.</strong> <span style="white-space: pre-line">{{ question.question_text }}</span>
-            </div>
-            {% for i in range(question.image_paths|figure_count) %}
-            <div class="mb-2">
-                <img src="{{ url_for('question_figure', question_id=question.id, index=i) }}"
-                     alt="Question figure" style="max-height: 220px; max-width: 70%">
-            </div>
-            {% endfor %}
-            {% if question.marks %}
-            <div class="text-end fw-bold">[{{ question.marks }} mark{{ 's' if question.marks != 1 }}]</div>
-            {% endif %}
-            <hr class="my-3">
-        </div>
         {% endfor %}
+        {% if not single %}<div class="qp-total">[Total: {{ g.marks }} marks]</div>{% endif %}
     </div>
+</div>
+{% endmacro %}
 
-    <!-- Footer -->
-    <div class="text-center text-muted mt-5 pt-3 border-top">
-        <small>Generated on {{ now.strftime('%Y-%m-%d at %H:%M') if now else 'N/A' }} | ResearchNest Question Bank System</small>
+<div class="question-paper-preview">
+    <div class="qp-sheet">
+        <div class="qp-brand">RESEARCHNEST QUESTION BANK</div>
+        <h2 class="qp-title">{{ title or 'Question Paper' }}</h2>
+        {% if subject %}<div class="qp-subtitle">{{ subject.code }} – {{ subject.name }}</div>{% endif %}
+
+        <div class="qp-info">
+            <div><b>Time allowed</b> {{ duration_label }}</div>
+            <div><b>Total marks</b> {{ total_marks }}</div>
+            <div><b>Questions</b> {{ layout.groups|length }}</div>
+        </div>
+        <div class="qp-candidate">
+            <div><b>Candidate name</b><span></span></div>
+            <div><b>Registration no.</b><span></span></div>
+        </div>
+
+        <div class="qp-instructions">
+            <div class="fw-bold mb-1">INSTRUCTIONS</div>
+            <ol class="mb-0">
+                <li>Answer <b>all</b> questions.</li>
+                {% if layout.sections %}<li>This paper has {{ layout.sections|length }} sections.</li>{% endif %}
+                <li>Write your answers in the answer booklet provided.</li>
+                <li>The number of marks is given in brackets [ ] at the end of each part.</li>
+                <li>Draw clear, labelled diagrams where they help your answer.</li>
+            </ol>
+        </div>
+
+        {% if layout.sections %}
+            {% for sec in layout.sections %}
+            <div class="qp-section">
+                <span>SECTION {{ sec.letter }}</span>
+                <small>{{ sec.name }} · {{ sec.marks }} mark{{ 's' if sec.marks != 1 }}</small>
+            </div>
+            {% for g in sec.groups %}{{ question(g) }}{% endfor %}
+            {% endfor %}
+        {% else %}
+            {% for g in layout.groups %}{{ question(g) }}{% endfor %}
+        {% endif %}
+
+        <div class="qp-end">END OF QUESTION PAPER</div>
+    </div>
+    <div class="qp-meta">
+        Difficulty mix: easy {{ (difficulty_distribution.easy * 100)|round|int }}% ·
+        medium {{ (difficulty_distribution.medium * 100)|round|int }}% ·
+        hard {{ (difficulty_distribution.hard * 100)|round|int }}%
+        {% if units %} · Units: {{ units|map(attribute='name')|join(', ') }}{% endif %}
     </div>
 </div>
 
 <style>
-.question-paper-preview {
-    font-family: 'Helvetica', Arial, sans-serif;
-    line-height: 1.6;
-    color: #333;
-    max-width: 100%;
-    overflow-x: auto;
+.question-paper-preview { background: #e9ecef; padding: 18px; border-radius: 6px; }
+.qp-sheet {
+    background: #fff; color: #111; max-width: 800px; margin: 0 auto; padding: 44px 52px 36px;
+    box-shadow: 0 2px 10px rgba(0,0,0,.25); font-family: "DejaVu Sans", "Segoe UI", Arial, sans-serif;
+    font-size: 15px; line-height: 1.5;
 }
-.question-paper-preview h2 {
-    color: #2c3e50;
-    font-weight: 600;
-    margin-bottom: 1rem;
-}
-.question-paper-preview .instructions {
-    background-color: #f8f9fa;
-    border-left: 4px solid #3498db;
-    padding: 1rem !important;
-    border-radius: 0.25rem;
-    margin: 1.5rem 0;
-}
-.question-paper-preview .question-text {
-    font-size: 1.05rem;
-}
-.question-paper-preview table {
-    width: 100%;
-    margin-bottom: 1.5rem;
-    border-collapse: collapse;
-    background-color: #fff;
-    box-shadow: 0 0.125rem 0.25rem rgba(0, 0, 0, 0.075);
-    border-radius: 0.25rem;
-    overflow: hidden;
-}
-.question-paper-preview table th {
-    background-color: #f1f5f9;
-    color: #1e293b;
-    font-weight: 600;
-    padding: 0.75rem 1rem;
-    text-align: left;
-    border: 1px solid #e2e8f0;
-}
-.question-paper-preview table td {
-    padding: 0.75rem 1rem;
-    border: 1px solid #e2e8f0;
-    vertical-align: top;
-}
-.question-paper-preview table tr:nth-child(even) {
-    background-color: #f8fafc;
-}
-.question-paper-preview table tr:hover {
-    background-color: #f1f5f9;
-}
-.question-paper-preview,
-.question-paper-preview .table,
-.question-paper-preview .table td,
-.question-paper-preview .table th {
-    --bs-table-bg: #fff;
-    --bs-table-color: #212529;
-    background-color: #fff;
-    color: #212529;
-}
-.question-paper-preview .table th,
-.question-paper-preview .bg-light { background-color: #f1f5f9 !important; color: #1e293b; }
-.question-paper-preview .text-muted { color: #6c757d !important; }
+.qp-brand { text-align: center; font-size: 11px; font-weight: 700; letter-spacing: .08em; color: #555; }
+.qp-title { text-align: center; font-weight: 700; font-size: 1.6rem; margin: 8px 0 2px; color: #111; }
+.qp-subtitle { text-align: center; color: #555; margin-bottom: 16px; }
+.qp-info { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 8px;
+           border-top: 2px solid #111; border-bottom: 2px solid #111; padding: 8px 2px; font-size: 14px; }
+.qp-info b { margin-right: 6px; }
+.qp-candidate { display: grid; grid-template-columns: 1fr 1fr; border: 1px solid #999; margin: 12px 0; font-size: 14px; }
+.qp-candidate > div { display: flex; }
+.qp-candidate > div + div { border-left: 1px solid #999; }
+.qp-candidate b { background: #f2f2f2; padding: 6px 10px; border-right: 1px solid #999; white-space: nowrap; }
+.qp-candidate span { flex: 1; }
+.qp-instructions { border: 1.5px solid #111; padding: 10px 14px; font-size: 14px; margin-bottom: 22px; }
+.qp-instructions ol { padding-left: 1.3rem; }
+.qp-section { display: flex; justify-content: space-between; align-items: baseline;
+              border-bottom: 1.5px solid #111; margin: 22px 0 12px; font-weight: 700; }
+.qp-section small { font-weight: 400; color: #555; }
+.qp-question { display: flex; gap: 10px; margin-bottom: 20px; page-break-inside: avoid; }
+.qp-num { font-weight: 700; min-width: 24px; }
+.qp-body { flex: 1; min-width: 0; }
+.qp-stem { margin-bottom: 6px; }
+.qp-lead { display: block; margin-bottom: 4px; }
+.qp-part { display: flex; gap: 8px; margin-bottom: 6px; }
+.qp-label { min-width: 26px; }
+.qp-text { flex: 1; }
+.qp-marks { min-width: 40px; text-align: right; white-space: nowrap; }
+.qp-part-figs { margin-left: 34px; }
+.qp-subpart { margin-left: 34px; }
+.qp-figure img { max-width: 100%; max-height: 260px; margin: 4px 0 8px; }
+.qp-total { text-align: right; font-weight: 700; font-size: 13px; color: #555; }
+.qp-end { text-align: center; font-weight: 700; font-size: 13px; color: #555; margin-top: 26px; }
+.qp-meta { text-align: center; color: #6c757d; font-size: 12px; margin-top: 10px; }
+@media (max-width: 576px) { .qp-sheet { padding: 22px 16px; font-size: 14px; } .qp-candidate { grid-template-columns: 1fr; } }
 </style>
