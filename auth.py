@@ -32,7 +32,7 @@ def require_admin(f):
     @wraps(f)
     def decorated_function(*args, **kwargs):
         if not current_user.is_authenticated:
-            return redirect(url_for('login', next=request.full_path))
+            return redirect(url_for('login', next=request.full_path.rstrip('?')))
         if not current_user.is_admin:
             flash('Admin access required.', 'error')
             return render_template('403.html'), 403

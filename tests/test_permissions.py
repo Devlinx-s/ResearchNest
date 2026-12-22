@@ -67,7 +67,7 @@ class Fixture:
     def build(cls):
         f = cls()
         dept = Department.query.first()
-        f.year = AcademicYear(name='2026', is_current=True)
+        f.year = AcademicYear.query.filter_by(is_current=True).first() or AcademicYear(name='2026', is_current=True)
         db.session.add(f.year)
         f.math = Subject(name='Mathematics', code='MAT', department_id=dept.id)
         f.chem = Subject(name='Chemistry', code='CHE', department_id=dept.id)

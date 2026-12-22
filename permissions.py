@@ -35,7 +35,7 @@ def roles_required(*roles):
         @wraps(f)
         def wrapper(*args, **kwargs):
             if not current_user.is_authenticated:
-                return redirect(url_for('login', next=request.full_path))
+                return redirect(url_for('login', next=request.full_path.rstrip('?')))
             if current_user.role not in roles:
                 return render_template('403.html'), 403
             return f(*args, **kwargs)
@@ -48,7 +48,7 @@ def login_required_active(f):
     @wraps(f)
     def wrapper(*args, **kwargs):
         if not current_user.is_authenticated:
-            return redirect(url_for('login', next=request.full_path))
+            return redirect(url_for('login', next=request.full_path.rstrip('?')))
         return f(*args, **kwargs)
     return wrapper
 

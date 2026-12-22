@@ -274,9 +274,16 @@ def initialize_database():
         logging.error(f"Database initialization failed: {e}")
 
 def _secure_default_accounts():
-    """Accounts still using the old published demo password must change it."""
-    from models import User
+    """Accounts still using the old published demo password must change it.
+    Also make sure a current academic year exists (upgraded databases have none)."""
+    from models import User, AcademicYear
+    from datetime import datetime as _dt
     try:
+        if not AcademicYear.query.first():
+            db.session.add(AcademicYear(name=str(_dt.now().year), is_current=True))
+        elif not AcademicYear.query.filter_by(is_current=True).first():
+            latest = AcademicYear.query.order_by(AcademicYear.name.desc()).first()
+            latest.is_current = True
         for user in User.query.filter_by(role=User.ROLE_ADMIN).all():
             if not user.must_change_password and user.check_password('admin123'):
                 user.must_change_password = True

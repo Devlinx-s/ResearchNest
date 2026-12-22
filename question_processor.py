@@ -1295,7 +1295,7 @@ class QuestionExtractor:
 
         doc = SimpleDocTemplate(file_path, pagesize=A4, topMargin=56, bottomMargin=50,
                                 leftMargin=LM, rightMargin=RM, title=title,
-                                author='ResearchNest Question Bank')
+                                author=_school_name())
 
         # ---- cover block ------------------------------------------------------
         story = []
@@ -1305,7 +1305,7 @@ class QuestionExtractor:
                 story.append(img)
             except Exception:
                 pass
-        story += [P('RESEARCHNEST QUESTION BANK', st_brand), Spacer(1, 8),
+        story += [P(_school_name().upper(), st_brand), Spacer(1, 8),
                   P(title, st_title)]
         if subject:
             story.append(P(f"{subject.code} – {subject.name}", st_sub))
@@ -1465,6 +1465,14 @@ class QuestionExtractor:
 
 _LABELS = 'abcdefghijklmnopqrstuvwxyz'
 _ROMAN_LABELS = _ROMAN
+
+
+def _school_name():
+    try:
+        from models import AppSetting
+        return AppSetting.get('school_name') or 'ResearchNest'
+    except Exception:
+        return 'ResearchNest'
 
 
 def duration_text(minutes: int) -> str:

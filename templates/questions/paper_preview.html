@@ -47,7 +47,7 @@
 
 <div class="question-paper-preview">
     <div class="qp-sheet">
-        <div class="qp-brand">RESEARCHNEST QUESTION BANK</div>
+        <div class="qp-brand">{{ (school_name or 'ResearchNest')|upper }}</div>
         <h2 class="qp-title">{{ title or 'Question Paper' }}</h2>
         {% if subject %}<div class="qp-subtitle">{{ subject.code }} – {{ subject.name }}</div>{% endif %}
 
