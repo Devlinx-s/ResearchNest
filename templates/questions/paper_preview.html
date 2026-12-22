@@ -33,7 +33,7 @@
                 {% for p in item.subs %}
                 <div class="qp-part qp-subpart">
                     <span class="qp-label">({{ p.label }})</span>
-                    <span class="qp-text">{{ p.text }}</span>
+                    <span class="qp-text">{% if p.sub_lead %}<span class="qp-lead">{{ p.sub_lead }}</span>{% endif %}{{ p.text }}</span>
                     {% if p.marks %}<span class="qp-marks">[{{ p.marks }}]</span>{% endif %}
                 </div>
                 {% if p.figs %}<div class="qp-part-figs qp-subpart">{% for f in p.figs %}{{ figure(f) }}{% endfor %}</div>{% endif %}

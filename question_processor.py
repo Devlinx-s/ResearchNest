@@ -1392,7 +1392,8 @@ class QuestionExtractor:
                 else:
                     rows.append([num, P(f"({item['label']})", st_txt), P(item['lead'], st_txt), ''])
                     for p in subs:
-                        sub = Table([[P(f"({p['label']})", st_txt), P(p['text'], st_txt)]],
+                        sub_body = f"{p['sub_lead']}\n{p['text']}" if p['sub_lead'] else p['text']
+                        sub = Table([[P(f"({p['label']})", st_txt), P(sub_body, st_txt)]],
                                     colWidths=[C_SUB, C_TXT - C_SUB])
                         sub.setStyle(TableStyle([('VALIGN', (0, 0), (-1, -1), 'TOP'),
                                                  ('LEFTPADDING', (0, 0), (-1, -1), 0),
@@ -1419,9 +1420,12 @@ class QuestionExtractor:
                                           ('LEFTPADDING', (0, 0), (-1, -1), 0),
                                           ('RIGHTPADDING', (0, 0), (-1, -1), 0),
                                           ('VALIGN', (0, 0), (-1, -1), 'BOTTOM')]))
-                story += [CondPageBreak(120), head, Spacer(1, 10)]
-            for g in groups:
-                story.append(KeepTogether([q_table(g), Spacer(1, 14)]))
+                story.append(CondPageBreak(120))
+            for i, g in enumerate(groups):
+                block = [q_table(g), Spacer(1, 14)]
+                if sec and i == 0:
+                    block = [head, Spacer(1, 10)] + block      # never strand a heading
+                story.append(KeepTogether(block))
 
         story += [Spacer(1, 10), P('END OF QUESTION PAPER', st_end)]
         doc.build(story, canvasmaker=NumberedCanvas)
@@ -1470,7 +1474,16 @@ def paper_layout(questions, by_unit=False):
                            'marks': q.marks or 0, 'figs': figs})
         g['marks'] += q.marks or 0
 
+    def _order(part):
+        # 5(b)(iv) -> (5, 2, 4): keep parts in the paper's original order
+        m = re.match(r'(\d+)(?:\(([a-z])\))?(?:\(([ivx]+)\))?', part['q'].question_number or '')
+        if not m:
+            return (0, 0, 0)
+        roman = _ROMAN.index(m.group(3)) + 1 if m.group(3) in _ROMAN else 0
+        return (int(m.group(1)), ord(m.group(2)) - 96 if m.group(2) else 0, roman)
+
     for g in groups:
+        g['parts'].sort(key=_order)
         stems = [p['full_stem'] for p in g['parts']]
         shared = os.path.commonprefix(stems) if all(stems) else ''
         if shared and shared not in stems:
@@ -1490,10 +1503,19 @@ def paper_layout(questions, by_unit=False):
         # lettered part whose lead is printed once, with (i), (ii)… sub-parts
         items = []
         for part in g['parts']:
-            if part['lead'] and items and items[-1]['lead'] == part['lead']:
-                items[-1]['subs'].append(part)
+            part['sub_lead'] = ''
+            m = re.match(r'\d+\(([a-z])\)\(', part['q'].question_number or '')
+            letter = m.group(1) if m else None          # set only for sub-parts like 5(b)(iv)
+            prev = items[-1] if items else None
+            if letter and prev and prev['letter'] == letter:
+                # same original part: its lead is printed once; extra text stays with the sub-part
+                if part['lead'].startswith(prev['lead']):
+                    part['sub_lead'] = part['lead'][len(prev['lead']):].strip()
+                else:
+                    part['sub_lead'] = part['lead']
+                prev['subs'].append(part)
             else:
-                items.append({'lead': part['lead'], 'subs': [part]})
+                items.append({'lead': part['lead'], 'subs': [part], 'letter': letter})
         for i, item in enumerate(items):
             item['label'] = _LABELS[i] if i < len(_LABELS) else str(i + 1)
             item['marks'] = sum(p['marks'] for p in item['subs'])
