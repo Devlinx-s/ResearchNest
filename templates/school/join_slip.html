@@ -1,0 +1,30 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Join slip – {{ klass.name }}</title>
+<style>
+  body { font-family: Arial, Helvetica, sans-serif; margin: 2rem; color: #111; }
+  .slips { display: grid; grid-template-columns: repeat(2, 1fr); gap: 1rem; }
+  .slip { border: 1px dashed #555; padding: 1rem 1.2rem; break-inside: avoid; }
+  .slip h2 { margin: 0 0 .3rem; font-size: 1.1rem; }
+  .code { font: bold 1.6rem/1.2 monospace; letter-spacing: .15em; margin: .4rem 0; }
+  .muted { color: #555; font-size: .85rem; }
+  @media print { .noprint { display: none; } body { margin: 1cm; } }
+</style>
+</head>
+<body>
+<p class="noprint"><button onclick="window.print()">Print</button> Cut along the dashed lines and hand one slip to each student.</p>
+<div class="slips">
+  {% for _ in range(10) %}
+  <div class="slip">
+    <h2>{{ school_name }} — {{ klass.name }}</h2>
+    <div class="muted">Sign up at: {{ signup_url }}</div>
+    <div class="code">{{ klass.join_code }}</div>
+    <div class="muted">Enter this join code, your admission number and your details.
+      Your teacher will approve your account before you can sign in.</div>
+  </div>
+  {% endfor %}
+</div>
+</body>
+</html>

@@ -29,6 +29,7 @@
             <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
             <button class="btn btn-outline-warning btn-sm"><i data-feather="refresh-cw" class="me-1"></i>Re-extract questions</button>
         </form>
+        {% if subjects|rejectattr('id', 'equalto', document.subject_id)|list %}
         <form method="POST" action="{{ url_for('move_question_document', document_id=document.id) }}" class="d-flex gap-1"
               onsubmit="return confirm('Move this document to the chosen subject? Its unit/topic assignments (including manual ones) will be redone for the new subject.');">
             <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
@@ -39,11 +40,40 @@
             </select>
             <button class="btn btn-outline-primary btn-sm text-nowrap"><i data-feather="corner-up-right" class="me-1"></i>Move</button>
         </form>
+        {% endif %}
         <form method="POST" action="{{ url_for('delete_question_document', document_id=document.id) }}"
               onsubmit="return confirm('Delete this document and all of its questions?');">
             <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
             <button class="btn btn-outline-danger btn-sm"><i data-feather="trash-2" class="me-1"></i>Delete document</button>
         </form>
+    </div>
+
+    {% set n_practice = questions|selectattr('visibility', 'equalto', 'practice')|list|length %}
+    <div class="card mb-3">
+        <div class="card-body py-2 d-flex flex-wrap align-items-center gap-3 small">
+            <span class="fw-semibold"><i data-feather="eye" class="feather-sm me-1"></i>Students</span>
+            <form method="POST" action="{{ url_for('document_sharing', document_id=document.id) }}" class="m-0 d-flex align-items-center gap-2">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                <input type="hidden" name="library_visible" value="{{ '0' if document.library_visible else '1' }}">
+                {% if document.library_visible %}
+                    <span class="badge bg-success">In students' library</span>
+                    <button class="btn btn-sm btn-outline-secondary">Remove from library</button>
+                {% else %}
+                    <span class="badge bg-secondary">Not in students' library</span>
+                    <button class="btn btn-sm btn-outline-success">Show in students' library</button>
+                {% endif %}
+            </form>
+            <span class="vr"></span>
+            <span>{{ n_practice }} of {{ questions|length }} questions shared for practice</span>
+            {% for vis, label, style in [('practice', 'Share all for practice', 'outline-success'), ('exam', 'Make all exam-only', 'outline-warning')] %}
+            <form method="POST" action="{{ url_for('document_sharing', document_id=document.id) }}" class="m-0">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                <input type="hidden" name="visibility" value="{{ vis }}">
+                <button class="btn btn-sm btn-{{ style }}">{{ label }}</button>
+            </form>
+            {% endfor %}
+            <span class="text-muted">Exam-only questions are never shown to students.</span>
+        </div>
     </div>
     {% endif %}
 
@@ -51,13 +81,13 @@
         {% if not units %}
         <div class="alert alert-warning">
             <strong>{{ document.subject.name }} has no units yet</strong>, so these questions can't be sorted by unit.
-            {% if current_user.is_admin %}<a href="{{ url_for('manage_units') }}">Add units</a> (and topics, which improve matching),
-            then click <em>Re-categorise into units</em>.{% else %}Ask an administrator to add units for this subject.{% endif %}
+            {% if can_edit %}<a href="{{ url_for('manage_units', subject_id=document.subject_id) }}">Add units</a> (and topics, which improve matching),
+            then click <em>Re-categorise into units</em>.{% else %}Ask a teacher of this subject to add units.{% endif %}
         </div>
         {% elif uncategorised %}
         <div class="alert alert-info">
             {{ uncategorised }} question{{ 's' if uncategorised != 1 }} didn't match any unit automatically.
-            Pick a unit for them below{% if current_user.is_admin %}, or give units and topics better descriptions
+            Pick a unit for them below{% if can_edit %}, or give units and topics better descriptions
             (<a href="{{ url_for('manage_units') }}">units</a>, <a href="{{ url_for('manage_topics') }}">topics</a>)
             and re-categorise{% endif %}.
         </div>
@@ -142,6 +172,7 @@
                         {% if question.has_table %}<span class="badge bg-light text-dark border">Table</span>{% endif %}
                         {% if question.has_image %}<span class="badge bg-light text-dark border">Figure</span>{% endif %}
                         {% if question.has_formula %}<span class="badge bg-light text-dark border">Formula</span>{% endif %}
+                        <span class="badge vis-badge bg-{{ 'success' if question.visibility == 'practice' else 'dark border' }} ms-1">{{ 'practice' if question.visibility == 'practice' else 'exam only' }}</span>
                     </div>
                     <span class="badge bg-{{ 'success' if question.difficulty_level == 'easy' else 'warning' if question.difficulty_level == 'medium' else 'danger' }} diff-badge">
                         {{ (question.difficulty_level or 'medium').title() }}</span>
@@ -163,7 +194,7 @@
 
                 {% if can_edit %}
                 <div class="row g-2 mt-2 align-items-center small">
-                    <div class="col-md-4">
+                    <div class="col-md-3">
                         <select class="form-select form-select-sm q-unit" {% if not units %}disabled{% endif %}>
                             <option value="">— No unit —</option>
                             {% for u in units %}
@@ -191,6 +222,12 @@
                             {% for d in ['easy', 'medium', 'hard'] %}
                             <option value="{{ d }}" {% if d == question.difficulty_level %}selected{% endif %}>{{ d.title() }}</option>
                             {% endfor %}
+                        </select>
+                    </div>
+                    <div class="col-md-1">
+                        <select class="form-select form-select-sm q-vis" title="Who can see this question">
+                            <option value="exam" {{ 'selected' if question.visibility != 'practice' }}>Exam</option>
+                            <option value="practice" {{ 'selected' if question.visibility == 'practice' }}>Practice</option>
                         </select>
                     </div>
                     <div class="col-md-1 text-muted q-status">
@@ -266,6 +303,11 @@ async function saveQuestion(card, payload) {
         if (!res.ok) throw new Error(data.error || res.statusText);
         card.dataset.unit = data.unit_id || '';
         card.dataset.difficulty = data.difficulty_level;
+        const vb = card.querySelector('.vis-badge');
+        if (vb) {
+            vb.textContent = data.visibility === 'practice' ? 'practice' : 'exam only';
+            vb.className = 'badge vis-badge ms-1 bg-' + (data.visibility === 'practice' ? 'success' : 'dark border');
+        }
         const badge = card.querySelector('.diff-badge');
         badge.textContent = data.difficulty_level[0].toUpperCase() + data.difficulty_level.slice(1);
         badge.className = 'badge diff-badge bg-' + ({easy: 'success', medium: 'warning', hard: 'danger'})[data.difficulty_level];
@@ -291,6 +333,7 @@ document.querySelectorAll('.question-item').forEach(card => {
     topicSel.addEventListener('change', () => saveQuestion(card, {topic_id: topicSel.value || null}));
     card.querySelector('.q-marks').addEventListener('change', e => saveQuestion(card, {marks: e.target.value}));
     card.querySelector('.q-diff').addEventListener('change', e => saveQuestion(card, {difficulty_level: e.target.value}));
+    card.querySelector('.q-vis').addEventListener('change', e => saveQuestion(card, {visibility: e.target.value}));
 });
 
 // Set initial active state

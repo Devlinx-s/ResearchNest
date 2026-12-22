@@ -1,0 +1,191 @@
+{% extends "base.html" %}
+{% block title %}School setup – {{ school_name }}{% endblock %}
+{% block content %}
+<div class="container py-4">
+    <div class="d-flex flex-wrap justify-content-between align-items-end mb-4 gap-2">
+        <div>
+            <h1 class="h3 mb-1">School setup</h1>
+            <p class="text-muted mb-0">Academic years, classes and join codes, and which teacher teaches what.</p>
+        </div>
+        <a href="{{ url_for('admin_users') }}" class="btn btn-outline-primary btn-sm"><i data-feather="user-plus" class="feather-sm me-1"></i>Users</a>
+    </div>
+
+    {% if not subjects %}
+    <div class="alert alert-warning">No subjects yet. <a href="{{ url_for('manage_subjects') }}">Add subjects</a> before assigning teachers.</div>
+    {% endif %}
+
+    <div class="row g-3 mb-4">
+        <!-- Settings -->
+        <div class="col-lg-6">
+            <div class="card h-100">
+                <div class="card-header"><h5 class="mb-0">Settings</h5></div>
+                <div class="card-body">
+                    <form method="POST" action="{{ url_for('admin_settings') }}" class="row g-2 align-items-end">
+                        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                        <div class="col-md-7">
+                            <label class="form-label small">School name</label>
+                            <input name="school_name" class="form-control form-control-sm" value="{{ school_name }}" maxlength="120" required>
+                        </div>
+                        <div class="col-md-3">
+                            <label class="form-label small">Practice papers / student / day</label>
+                            <input name="practice_daily_limit" type="number" min="0" max="500" class="form-control form-control-sm" value="{{ practice_limit }}">
+                        </div>
+                        <div class="col-md-2 d-grid"><button class="btn btn-sm btn-primary">Save</button></div>
+                    </form>
+                </div>
+            </div>
+        </div>
+        <!-- Years -->
+        <div class="col-lg-6">
+            <div class="card h-100">
+                <div class="card-header"><h5 class="mb-0">Academic years</h5></div>
+                <div class="card-body">
+                    <div class="d-flex flex-wrap gap-2 mb-3">
+                        {% for y in years %}
+                            {% if y.is_current %}
+                                <span class="badge bg-success align-self-center px-3 py-2">{{ y.name }} · current</span>
+                            {% else %}
+                                <form method="POST" action="{{ url_for('admin_set_current_year', year_id=y.id) }}" class="m-0">
+                                    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                                    <button class="btn btn-sm btn-outline-secondary" title="Make current">{{ y.name }}</button>
+                                </form>
+                            {% endif %}
+                        {% else %}
+                            <span class="text-muted">None yet.</span>
+                        {% endfor %}
+                    </div>
+                    <form method="POST" action="{{ url_for('admin_add_year') }}" class="d-flex gap-2">
+                        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                        <input name="name" class="form-control form-control-sm" placeholder="e.g. {{ now.year + 1 }}" maxlength="20" required>
+                        <button class="btn btn-sm btn-outline-primary text-nowrap">Add year</button>
+                    </form>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- Classes -->
+    <div class="card mb-4">
+        <div class="card-header d-flex justify-content-between align-items-center">
+            <h5 class="mb-0">Classes &amp; join codes</h5>
+            <small class="text-muted">Students sign up with the code, then a teacher of the class approves them.</small>
+        </div>
+        <div class="card-body border-bottom">
+            <form method="POST" action="{{ url_for('admin_add_class') }}" class="row g-2 align-items-end">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                <div class="col-md-4"><label class="form-label small">Class name</label>
+                    <input name="name" class="form-control form-control-sm" placeholder="e.g. Form 2 East" maxlength="80" required></div>
+                <div class="col-md-3"><label class="form-label small">Level</label>
+                    <input name="level" class="form-control form-control-sm" placeholder="e.g. Form 2" maxlength="40"></div>
+                <div class="col-md-3"><label class="form-label small">Academic year</label>
+                    <select name="academic_year_id" class="form-select form-select-sm">
+                        {% for y in years %}<option value="{{ y.id }}" {{ 'selected' if y.is_current }}>{{ y.name }}</option>{% endfor %}
+                    </select></div>
+                <div class="col-md-2 d-grid"><button class="btn btn-sm btn-primary" {{ 'disabled' if not years }}>Add class</button></div>
+            </form>
+        </div>
+        <div class="table-responsive">
+            <table class="table table-sm align-middle mb-0">
+                <thead><tr><th class="ps-3">Class</th><th>Year</th><th class="text-end">Students</th><th>Join code</th><th class="text-end pe-3">Actions</th></tr></thead>
+                <tbody>
+                {% for c in classes %}
+                <tr id="class-{{ c.id }}" class="{{ 'opacity-50' if not c.is_active }}">
+                    <td class="ps-3">
+                        <a href="{{ url_for('class_detail', class_id=c.id) }}" class="fw-semibold text-decoration-none">{{ c.name }}</a>
+                        {% if c.level %}<small class="text-muted ms-1">{{ c.level }}</small>{% endif %}
+                        {% if not c.is_active %}<span class="badge bg-secondary ms-1">archived</span>{% endif %}
+                    </td>
+                    <td>{{ c.academic_year.name }}</td>
+                    <td class="text-end">{{ counts.get(c.id, 0) }}
+                        {% if pending.get(c.id) %}<span class="badge bg-info ms-1" title="Waiting for approval">+{{ pending[c.id] }} pending</span>{% endif %}</td>
+                    <td>
+                        {% if c.join_open(now) %}
+                            <code class="fs-6">{{ c.join_code }}</code>
+                            {% if c.join_expires_at %}<small class="text-muted d-block">until {{ c.join_expires_at.strftime('%d %b %Y %H:%M') }}</small>{% endif %}
+                        {% else %}
+                            <span class="text-muted small">sign-up closed{% if c.join_expires_at and c.join_expires_at <= now %} (expired){% endif %}</span>
+                        {% endif %}
+                    </td>
+                    <td class="text-end pe-3">
+                        <div class="d-inline-flex flex-wrap gap-1 justify-content-end">
+                            {% for action, label, style in [('rotate_code', 'New code', 'outline-warning'),
+                                                            ('toggle_join', 'Close sign-up' if c.join_enabled else 'Open sign-up', 'outline-secondary'),
+                                                            ('toggle_active', 'Archive' if c.is_active else 'Restore', 'outline-secondary')] %}
+                            <form method="POST" action="{{ url_for('admin_update_class', class_id=c.id) }}" class="m-0">
+                                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                                <input type="hidden" name="action" value="{{ action }}">
+                                <button class="btn btn-sm btn-{{ style }}">{{ label }}</button>
+                            </form>
+                            {% endfor %}
+                            <a href="{{ url_for('admin_class_slip', class_id=c.id) }}" target="_blank" class="btn btn-sm btn-outline-primary" title="Printable join slip"><i data-feather="printer" class="feather-sm"></i></a>
+                        </div>
+                        <form method="POST" action="{{ url_for('admin_update_class', class_id=c.id) }}" class="d-flex gap-1 justify-content-end mt-1">
+                            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                            <input type="hidden" name="action" value="set_expiry">
+                            <input type="datetime-local" name="join_expires_at" class="form-control form-control-sm" style="max-width:14rem"
+                                   value="{{ c.join_expires_at.strftime('%Y-%m-%dT%H:%M') if c.join_expires_at }}" title="Code expiry (empty = never)">
+                            <button class="btn btn-sm btn-outline-secondary text-nowrap">Set expiry</button>
+                        </form>
+                    </td>
+                </tr>
+                {% else %}
+                <tr><td colspan="5" class="text-muted ps-3 py-3">No classes yet — add the first one above.</td></tr>
+                {% endfor %}
+                </tbody>
+            </table>
+        </div>
+    </div>
+
+    <!-- Teaching assignments -->
+    <div class="card mb-4" id="assignments">
+        <div class="card-header d-flex justify-content-between align-items-center">
+            <h5 class="mb-0">Teaching assignments</h5>
+            <small class="text-muted">A teacher only sees the subjects and classes listed here.</small>
+        </div>
+        <div class="card-body border-bottom">
+            <form method="POST" action="{{ url_for('admin_add_assignment') }}" class="row g-2 align-items-end">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                <div class="col-md-4"><label class="form-label small">Teacher</label>
+                    <select name="teacher_id" class="form-select form-select-sm" required>
+                        <option value="">Choose…</option>
+                        {% for t in teachers %}<option value="{{ t.id }}">{{ t.full_name }} ({{ t.email }})</option>{% endfor %}
+                    </select></div>
+                <div class="col-md-3"><label class="form-label small">Subject</label>
+                    <select name="subject_id" class="form-select form-select-sm" required>
+                        <option value="">Choose…</option>
+                        {% for s in subjects %}<option value="{{ s.id }}">{{ s.code }} – {{ s.name }}</option>{% endfor %}
+                    </select></div>
+                <div class="col-md-3"><label class="form-label small">Class</label>
+                    <select name="class_id" class="form-select form-select-sm" required>
+                        <option value="">Choose…</option>
+                        {% for c in classes if c.is_active %}<option value="{{ c.id }}">{{ c.name }} ({{ c.academic_year.name }})</option>{% endfor %}
+                    </select></div>
+                <div class="col-md-2 d-grid"><button class="btn btn-sm btn-primary">Assign</button></div>
+            </form>
+            {% if not teachers %}<small class="text-muted d-block mt-2">No active teachers yet — <a href="{{ url_for('admin_users') }}">create teacher accounts</a> first.</small>{% endif %}
+        </div>
+        <div class="table-responsive">
+            <table class="table table-sm align-middle mb-0">
+                <thead><tr><th class="ps-3">Teacher</th><th>Subject</th><th>Class</th><th class="text-end pe-3"></th></tr></thead>
+                <tbody>
+                {% for ta in assignments|sort(attribute='teacher.first_name') %}
+                <tr>
+                    <td class="ps-3">{{ ta.teacher.full_name }} {% if ta.teacher.status != 'active' %}<span class="badge bg-secondary">{{ ta.teacher.status }}</span>{% endif %}</td>
+                    <td><span class="badge bg-secondary me-1">{{ ta.subject.code }}</span>{{ ta.subject.name }}</td>
+                    <td>{{ ta.school_class.name }}</td>
+                    <td class="text-end pe-3">
+                        <form method="POST" action="{{ url_for('admin_delete_assignment', ta_id=ta.id) }}" class="m-0">
+                            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                            <button class="btn btn-sm btn-outline-danger" title="Remove"><i data-feather="x" class="feather-sm"></i></button>
+                        </form>
+                    </td>
+                </tr>
+                {% else %}
+                <tr><td colspan="4" class="text-muted ps-3 py-3">No assignments yet.</td></tr>
+                {% endfor %}
+                </tbody>
+            </table>
+        </div>
+    </div>
+</div>
+{% endblock %}

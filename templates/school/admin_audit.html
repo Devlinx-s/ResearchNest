@@ -1,0 +1,38 @@
+{% extends "base.html" %}
+{% block title %}Audit log – {{ school_name }}{% endblock %}
+{% block content %}
+<div class="container py-4">
+    <h1 class="h3 mb-1">Audit log</h1>
+    <p class="text-muted">Who did what, and when. Entries cannot be edited.</p>
+    <form class="row g-2 mb-3" method="GET">
+        <div class="col-md-4"><input name="action" value="{{ request.args.get('action', '') }}" class="form-control form-control-sm" placeholder="Filter by action, e.g. login, published, deleted"></div>
+        <div class="col-md-2 d-grid"><button class="btn btn-sm btn-outline-secondary">Filter</button></div>
+    </form>
+    <div class="card"><div class="table-responsive">
+        <table class="table table-sm align-middle mb-0 small">
+            <thead><tr><th class="ps-3">When</th><th>Who</th><th>Action</th><th>Record</th><th>Details</th><th>IP</th></tr></thead>
+            <tbody>
+            {% for e in logs.items %}
+            <tr>
+                <td class="ps-3 text-nowrap">{{ e.created_at.strftime('%d %b %Y %H:%M:%S') }}</td>
+                <td>{% if e.user %}<a href="{{ url_for('admin_audit', user_id=e.user_id) }}" class="text-decoration-none">{{ e.user.full_name }}</a> <span class="text-muted">({{ e.user.role }})</span>{% else %}—{% endif %}</td>
+                <td><code>{{ e.action }}</code></td>
+                <td class="text-muted">{{ e.target_type or '' }}{{ ' #' ~ e.target_id if e.target_id }}</td>
+                <td>{{ e.detail or '' }}</td>
+                <td class="text-muted">{{ e.ip or '' }}</td>
+            </tr>
+            {% else %}
+            <tr><td colspan="6" class="text-muted ps-3 py-3">Nothing recorded yet.</td></tr>
+            {% endfor %}
+            </tbody>
+        </table>
+    </div></div>
+    {% if logs.pages > 1 %}
+    <nav class="mt-3"><ul class="pagination pagination-sm">
+        {% if logs.has_prev %}<li class="page-item"><a class="page-link" href="{{ url_for('admin_audit', page=logs.prev_num, action=request.args.get('action')) }}">Newer</a></li>{% endif %}
+        <li class="page-item disabled"><span class="page-link">Page {{ logs.page }} of {{ logs.pages }}</span></li>
+        {% if logs.has_next %}<li class="page-item"><a class="page-link" href="{{ url_for('admin_audit', page=logs.next_num, action=request.args.get('action')) }}">Older</a></li>{% endif %}
+    </ul></nav>
+    {% endif %}
+</div>
+{% endblock %}

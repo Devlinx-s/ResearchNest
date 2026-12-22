@@ -22,12 +22,44 @@ db = SQLAlchemy(model_class=Base)
 # Create the app
 app = Flask(__name__)
 app.config.from_pyfile('config.py')
-app.config['SQLALCHEMY_DATABASE_URI'] = 'sqlite:///' + os.path.join(app.instance_path, 'researchnest.db')
+os.makedirs(app.instance_path, exist_ok=True)
+app.config['SQLALCHEMY_DATABASE_URI'] = (os.environ.get('RESEARCHNEST_DATABASE_URI') or
+                                         'sqlite:///' + os.path.join(app.instance_path, 'researchnest.db'))
 app.config['SQLALCHEMY_TRACK_MODIFICATIONS'] = False
-app.config['UPLOAD_FOLDER'] = os.path.join(app.instance_path, 'uploads')
+app.config['UPLOAD_FOLDER'] = os.environ.get('RESEARCHNEST_UPLOAD_FOLDER') or os.path.join(app.instance_path, 'uploads')
 app.config['MAX_CONTENT_LENGTH'] = 16 * 1024 * 1024  # 16MB max file size
-app.config['SECRET_KEY'] = os.environ.get('SECRET_KEY') or 'dev-key-123'
-app.config['DEBUG'] = True
+
+
+def _secret_key():
+    """SECRET_KEY from the environment, else a random key kept in instance/.
+    Never a hard-coded value: anyone knowing it could forge login sessions."""
+    key = os.environ.get('SECRET_KEY')
+    if key:
+        return key
+    path = os.path.join(app.instance_path, 'secret_key')
+    if not os.path.exists(path):
+        import secrets
+        with open(path, 'w') as fh:
+            fh.write(secrets.token_hex(32))
+        os.chmod(path, 0o600)
+    with open(path) as fh:
+        return fh.read().strip()
+
+
+app.config['SECRET_KEY'] = _secret_key()
+app.config['DEBUG'] = os.environ.get('FLASK_DEBUG') == '1'
+
+# Sessions: HttpOnly, SameSite, 8-hour lifetime; Secure when served over HTTPS
+from datetime import timedelta  # noqa: E402
+app.config.update(
+    SESSION_COOKIE_HTTPONLY=True,
+    SESSION_COOKIE_SAMESITE='Lax',
+    SESSION_COOKIE_SECURE=os.environ.get('RESEARCHNEST_HTTPS') == '1',
+    REMEMBER_COOKIE_HTTPONLY=True,
+    REMEMBER_COOKIE_SECURE=os.environ.get('RESEARCHNEST_HTTPS') == '1',
+    PERMANENT_SESSION_LIFETIME=timedelta(hours=8),
+    WTF_CSRF_TIME_LIMIT=None,          # token valid for the whole session
+)
 
 # Configure logging
 if not os.path.exists('logs'):
@@ -55,7 +87,9 @@ logging.getLogger('werkzeug').setLevel(logging.INFO)
 
 # Initialize extensions
 db.init_app(app)
-socketio = SocketIO(app, cors_allowed_origins="*", logger=True, engineio_logger=True)
+from flask_wtf.csrf import CSRFProtect  # noqa: E402
+csrf = CSRFProtect(app)          # every POST/PUT/DELETE needs a valid token
+socketio = SocketIO(app, logger=False, engineio_logger=False)
 migrate = Migrate(app, db)
 
 # Configure logging for SocketIO
@@ -101,7 +135,13 @@ def initialize_database():
         departments[dept_name] = dept
     
     db.session.flush()  # Get department IDs
-    
+
+    if os.environ.get('RESEARCHNEST_SAMPLE_DATA') != '1':
+        db.session.commit()
+        logging.info("Database initialized — open /setup to create the first admin")
+        return
+
+    # Optional demo content (RESEARCHNEST_SAMPLE_DATA=1)
     # Initialize sample subjects for Computer Science
     cs_dept = departments['Computer Science']
     subjects_data = [
@@ -225,24 +265,27 @@ def initialize_database():
             )
             db.session.add(topic)
     
-    # Create demo admin user
-    demo_user = User(
-        email='admin@researchnest.local',
-        first_name='Admin',
-        last_name='User',
-        is_admin=True
-    )
-    demo_user.set_password('admin123')
-    db.session.add(demo_user)
-    
+    # No default admin account: the first admin is created on the /setup page.
     try:
         db.session.commit()
-        logging.info("Database initialized successfully")
-        logging.info("Demo admin: admin@researchnest.local / password: admin123")
-        logging.info("Sample subjects, units, and topics created")
+        logging.info("Database initialized successfully — open /setup to create the first admin")
     except Exception as e:
         db.session.rollback()
         logging.error(f"Database initialization failed: {e}")
+
+def _secure_default_accounts():
+    """Accounts still using the old published demo password must change it."""
+    from models import User
+    try:
+        for user in User.query.filter_by(role=User.ROLE_ADMIN).all():
+            if not user.must_change_password and user.check_password('admin123'):
+                user.must_change_password = True
+                logging.warning(f"{user.email} uses the old demo password — a change is forced at next login")
+        db.session.commit()
+    except Exception as e:
+        db.session.rollback()
+        logging.error(f"Default-account check failed: {e}")
+
 
 # Add custom Jinja2 filters
 @app.template_filter('from_json')
@@ -259,13 +302,16 @@ def from_json_filter(value):
 # Import routes after app initialization
 from routes import *  # noqa: E402, F403
 from auth import *  # noqa: E402, F403
+import school_routes  # noqa: E402,F401
 
 with app.app_context():
-    initialize_database()
-    # Patch columns that create_all() can't add to existing SQLite tables
+    # Patch columns that create_all() can't add to existing SQLite tables —
+    # before anything queries the ORM models
     if app.config['SQLALCHEMY_DATABASE_URI'].startswith('sqlite:///'):
         try:
             from run_migrations import migrate as _repair_schema
             _repair_schema(app.config['SQLALCHEMY_DATABASE_URI'][len('sqlite:///'):], verbose=False)
         except Exception as _e:
             logging.error(f"Schema repair failed: {_e}")
+    initialize_database()
+    _secure_default_accounts()

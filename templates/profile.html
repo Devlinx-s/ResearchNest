@@ -41,7 +41,7 @@
                 </div>
                 <div class="mb-3">
                     <label class="form-label">Role</label>
-                    <input type="text" class="form-control" value="{% if user.is_admin %}Admin{% else %}User{% endif %}" readonly>
+                    <input type="text" class="form-control" value="{{ user.role|title }}" readonly>
                 </div>
                 <button type="submit" class="btn btn-primary">Save Changes</button>
             </form>

@@ -18,7 +18,16 @@
                         
                         <!-- Paper Details -->
                         <div class="row">
-                            <div class="col-md-6">
+                            <div class="col-md-4">
+                                <div class="mb-3">
+                                    <label for="paperKind" class="form-label">Paper type</label>
+                                    <select name="kind" id="paperKind" class="form-select">
+                                        <option value="exam" {{ 'selected' if kind != 'revision' }}>Exam (private until published)</option>
+                                        <option value="revision" {{ 'selected' if kind == 'revision' }}>Revision / homework</option>
+                                    </select>
+                                </div>
+                            </div>
+                            <div class="col-md-4">
                                 <div class="mb-3">
                                     <label for="{{ form.title.id }}" class="form-label">Paper Title *</label>
                                     {{ form.title(class="form-control" + (" is-invalid" if form.title.errors else ""), placeholder="Enter paper title") }}
@@ -27,7 +36,7 @@
                                     {% endif %}
                                 </div>
                             </div>
-                            <div class="col-md-6">
+                            <div class="col-md-4">
                                 <div class="mb-3">
                                     <label for="{{ form.subject_id.id }}" class="form-label">Subject *</label>
                                     {{ form.subject_id(class="form-select" + (" is-invalid" if form.subject_id.errors else ""), id="subjectSelect") }}

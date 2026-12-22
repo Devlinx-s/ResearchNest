@@ -1,0 +1,29 @@
+{% extends "base.html" %}
+{% block title %}Assigned papers – {{ school_name }}{% endblock %}
+{% block content %}
+<div class="container py-4">
+    <h1 class="h3 mb-1">Assigned papers</h1>
+    <p class="text-muted">Papers your teachers have released to your class.</p>
+    <div class="card"><div class="table-responsive">
+        <table class="table align-middle mb-0">
+            <thead><tr><th class="ps-3">Paper</th><th>Subject</th><th class="text-end">Marks</th><th>Time</th><th>Released</th><th>Due</th><th class="pe-3"></th></tr></thead>
+            <tbody>
+            {% for a in assignments %}
+            <tr>
+                <td class="ps-3">{{ a.paper.title }}
+                    {% if a.instructions %}<div class="small text-muted">{{ a.instructions }}</div>{% endif %}</td>
+                <td>{{ a.paper.subject.name }}</td>
+                <td class="text-end">{{ a.paper.total_marks }}</td>
+                <td>{{ a.paper.duration_minutes }} min</td>
+                <td class="small">{{ a.release_at.strftime('%d %b %Y') }}</td>
+                <td class="small">{% if a.due_at %}<span class="{{ 'text-danger' if a.due_at < now }}">{{ a.due_at.strftime('%d %b %Y %H:%M') }}</span>{% else %}—{% endif %}</td>
+                <td class="pe-3 text-end"><a href="{{ url_for('download_generated_paper', id=a.paper_id) }}" class="btn btn-sm btn-primary"><i data-feather="download" class="feather-sm me-1"></i>PDF</a></td>
+            </tr>
+            {% else %}
+            <tr><td colspan="7" class="text-muted ps-3 py-4">Nothing yet. Papers appear here when your teacher releases them.</td></tr>
+            {% endfor %}
+            </tbody>
+        </table>
+    </div></div>
+</div>
+{% endblock %}

@@ -110,6 +110,7 @@
                             <span class="badge bg-{{ 'success' if question.difficulty_level == 'easy' else ('warning' if question.difficulty_level == 'medium' else 'danger') }}">
                                 {{ question.difficulty_level|title }}
                             </span>
+                            <span class="badge bg-{{ 'success' if question.visibility == 'practice' else 'dark border' }}">{{ 'practice' if question.visibility == 'practice' else 'exam only' }}</span>
                         </td>
                         <td>{{ question.marks }}</td>
                         <td>

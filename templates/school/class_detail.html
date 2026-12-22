@@ -1,0 +1,101 @@
+{% extends "base.html" %}
+{% block title %}{{ klass.name }} – {{ school_name }}{% endblock %}
+{% block content %}
+<div class="container py-4">
+    <nav class="small mb-2"><a href="{{ url_for('my_classes') }}" class="text-decoration-none">← Classes</a></nav>
+    <div class="d-flex flex-wrap justify-content-between align-items-end gap-2 mb-3">
+        <div>
+            <h1 class="h3 mb-1">{{ klass.name }}</h1>
+            <p class="text-muted mb-0">{{ klass.level or '' }} · {{ klass.academic_year.name }}
+                {% if klass.join_open(now) %} · join code <code>{{ klass.join_code }}</code>{% else %} · sign-up closed{% endif %}</p>
+        </div>
+        <a href="{{ url_for('my_generated_papers') }}" class="btn btn-sm btn-outline-primary"><i data-feather="send" class="feather-sm me-1"></i>Publish a paper</a>
+    </div>
+
+    {% set pending = students|selectattr('status', 'equalto', 'pending')|list %}
+    {% if pending %}
+    <div class="card border-info mb-4">
+        <div class="card-header"><h5 class="mb-0"><i data-feather="user-check" class="feather-sm me-2 text-info"></i>Waiting for approval ({{ pending|length }})</h5></div>
+        <div class="table-responsive">
+            <table class="table table-sm align-middle mb-0">
+                <thead><tr><th class="ps-3">Name</th><th>Admission no.</th><th>Email</th><th>Requested</th><th class="text-end pe-3"></th></tr></thead>
+                <tbody>
+                {% for s in pending %}
+                <tr>
+                    <td class="ps-3">{{ s.full_name }}</td>
+                    <td>{{ s.admission_no or '—' }}</td>
+                    <td class="small">{{ s.email }}</td>
+                    <td class="small text-muted">{{ s.created_at.strftime('%d %b %Y %H:%M') if s.created_at }}</td>
+                    <td class="text-end pe-3">
+                        <div class="d-inline-flex gap-1">
+                        {% for decision, label, style in [('approve', 'Approve', 'success'), ('reject', 'Reject', 'outline-danger')] %}
+                        <form method="POST" action="{{ url_for('decide_student', user_id=s.id) }}" class="m-0">
+                            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                            <input type="hidden" name="decision" value="{{ decision }}">
+                            <input type="hidden" name="back" value="{{ request.path }}">
+                            <button class="btn btn-sm btn-{{ style }}">{{ label }}</button>
+                        </form>
+                        {% endfor %}
+                        </div>
+                    </td>
+                </tr>
+                {% endfor %}
+                </tbody>
+            </table>
+        </div>
+        <div class="card-footer small text-muted">Check the name and admission number against your class list before approving.</div>
+    </div>
+    {% endif %}
+
+    <div class="row g-3">
+        <div class="col-lg-7">
+            <div class="card h-100">
+                <div class="card-header"><h5 class="mb-0">Students</h5></div>
+                <div class="table-responsive">
+                    <table class="table table-sm align-middle mb-0">
+                        <thead><tr><th class="ps-3">Name</th><th>Admission no.</th><th class="text-end">Practice papers (30 days)</th><th class="pe-3">Status</th></tr></thead>
+                        <tbody>
+                        {% for s in students if s.status != 'pending' %}
+                        <tr class="{{ 'opacity-50' if s.status == 'disabled' }}">
+                            <td class="ps-3">{{ s.full_name }}</td>
+                            <td>{{ s.admission_no or '—' }}</td>
+                            <td class="text-end">{{ practice.get(s.id, 0) }}</td>
+                            <td class="pe-3"><span class="badge bg-{{ 'success' if s.status == 'active' else 'secondary' }}">{{ s.status }}</span></td>
+                        </tr>
+                        {% else %}
+                        <tr><td colspan="4" class="text-muted ps-3 py-3">No students yet. Give the class its join code.</td></tr>
+                        {% endfor %}
+                        </tbody>
+                    </table>
+                </div>
+            </div>
+        </div>
+        <div class="col-lg-5">
+            <div class="card h-100">
+                <div class="card-header"><h5 class="mb-0">Papers published to this class</h5></div>
+                <div class="list-group list-group-flush">
+                    {% for a in assignments %}
+                    <div class="list-group-item">
+                        <div class="d-flex justify-content-between align-items-start">
+                            <div>
+                                <div>{{ a.paper.title }}</div>
+                                <small class="text-muted">{{ a.paper.subject.code }} · {{ a.paper.total_marks }} marks ·
+                                    {% if a.release_at > now %}<span class="text-warning">releases {{ a.release_at.strftime('%d %b %H:%M') }}</span>
+                                    {% else %}released {{ a.release_at.strftime('%d %b %Y') }}{% endif %}
+                                    {% if a.due_at %} · due {{ a.due_at.strftime('%d %b %H:%M') }}{% endif %}</small>
+                            </div>
+                            <form method="POST" action="{{ url_for('unpublish_paper', pa_id=a.id) }}" class="m-0">
+                                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                                <button class="btn btn-sm btn-outline-danger" title="Withdraw from class"><i data-feather="x" class="feather-sm"></i></button>
+                            </form>
+                        </div>
+                    </div>
+                    {% else %}
+                    <div class="list-group-item text-muted">None yet.</div>
+                    {% endfor %}
+                </div>
+            </div>
+        </div>
+    </div>
+</div>
+{% endblock %}

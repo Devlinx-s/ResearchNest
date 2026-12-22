@@ -812,8 +812,9 @@ class QuestionCategoriser:
 class QuestionSelector:
     """Choose questions totalling exactly `total_marks` where possible."""
 
-    def __init__(self, subject_id, unit_ids=None, topic_ids=None):
+    def __init__(self, subject_id, unit_ids=None, topic_ids=None, practice_only=False):
         self.subject_id = subject_id
+        self.practice_only = practice_only
         self.unit_ids = [int(u) for u in (unit_ids or []) if u]
         self.topic_ids = [int(t) for t in (topic_ids or []) if t]
 
@@ -831,6 +832,8 @@ class QuestionSelector:
                             QuestionDocument.status.is_(None),
                             QuestionDocument.status != 'rejected'))
              .filter(Question.marks > 0))
+        if self.practice_only:          # students: never exam-only questions
+            q = q.filter(Question.visibility == 'practice')
 
         if self.unit_ids:
             topics = Topic.query.filter(Topic.id.in_(self.topic_ids)).all() if self.topic_ids else []
@@ -1180,15 +1183,16 @@ class QuestionExtractor:
 
     # ------------------------------------------------------------------ #
     def select_questions(self, subject_id, unit_ids, topic_ids, total_marks,
-                         difficulty_distribution, question_ids=None):
+                         difficulty_distribution, question_ids=None, practice_only=False):
         """Returns (questions, info)."""
-        return QuestionSelector(subject_id, unit_ids, topic_ids).select(
+        return QuestionSelector(subject_id, unit_ids, topic_ids, practice_only).select(
             total_marks, difficulty_distribution, question_ids=question_ids)
 
     # ------------------------------------------------------------------ #
     def generate_question_paper(self, subject_id, unit_ids=None, topic_ids=None,
                                 total_marks=100, difficulty_distribution=None,
-                                title=None, duration_minutes=None, question_ids=None):
+                                title=None, duration_minutes=None, question_ids=None,
+                                practice_only=False):
         """Build the PDF. Returns (filename, file_path, info) or None."""
         from flask import current_app
         from xml.sax.saxutils import escape
@@ -1202,7 +1206,8 @@ class QuestionExtractor:
 
         difficulty_distribution = difficulty_distribution or {'easy': 0.3, 'medium': 0.5, 'hard': 0.2}
         questions, info = self.select_questions(subject_id, unit_ids, topic_ids, total_marks,
-                                                difficulty_distribution, question_ids)
+                                                difficulty_distribution, question_ids,
+                                                practice_only=practice_only)
         if not questions:
             return None
 

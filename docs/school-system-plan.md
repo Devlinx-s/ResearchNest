@@ -87,8 +87,10 @@ Anything outside a user's scope returns **404** (we don't reveal that it exists)
 4. Generate an exam paper (stays private) or a revision paper → publish to a class with a release time.
 
 **Student**
+1. Sign up with name, admission number, email/password and the class join code → account **pending**.
+2. A teacher of that class (or an admin) approves it → enrolled and able to log in.
 3. Dashboard: my subjects, papers released to my class, library, practice.
-3. Practice: choose subject/units and marks → paper built only from practice questions.
+4. Practice: choose subject/units and marks → paper built only from practice questions.
 
 ## 7. How the rules are enforced (so they hold everywhere)
 

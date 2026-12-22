@@ -1,11 +1,14 @@
 {% extends "base.html" %}
 
-{% block title %}My Generated Papers - ResearchNest{% endblock %}
+{% block title %}My papers – {{ school_name }}{% endblock %}
 
 {% block content %}
 <div class="container my-4">
     <div class="d-flex justify-content-between align-items-center mb-4">
-        <h2><i data-feather="file-plus" class="me-2"></i>My Generated Papers</h2>
+        <div>
+            <h2 class="mb-1"><i data-feather="file-plus" class="me-2"></i>My papers</h2>
+            <p class="text-muted mb-0 small">Papers stay private to you until you publish them to a class. Students see a paper only from its release time.</p>
+        </div>
         <a href="{{ url_for('generate_question_paper') }}" class="btn btn-success">
             <i data-feather="plus" class="me-1"></i>Generate New Paper
         </a>
@@ -17,7 +20,8 @@
         <div class="col-md-6 col-lg-4 mb-4">
             <div class="card h-100">
                 <div class="card-header d-flex justify-content-between align-items-center">
-                    <small class="text-muted">{{ paper.subject.code }}</small>
+                    <small class="text-muted">{{ paper.subject.code }}
+                        <span class="badge bg-{{ 'warning text-dark' if paper.kind == 'exam' else 'secondary' }} ms-1">{{ paper.kind }}</span></small>
                     <span class="badge bg-info">{{ paper.total_marks }} marks</span>
                 </div>
                 <div class="card-body">
@@ -44,6 +48,41 @@
                         {% endif %}
                     </div>
                     {% endif %}
+
+                    <div class="border-top pt-2 mt-2">
+                        {% for a in paper.assignments %}
+                        <div class="d-flex justify-content-between align-items-center small mb-1">
+                            <span><i data-feather="send" class="feather-sm me-1 text-success"></i>{{ a.school_class.name }} ·
+                                {% if a.release_at > now %}<span class="text-warning">from {{ a.release_at.strftime('%d %b %H:%M') }}</span>
+                                {% else %}released{% endif %}{% if a.due_at %} · due {{ a.due_at.strftime('%d %b') }}{% endif %}</span>
+                            <form method="POST" action="{{ url_for('unpublish_paper', pa_id=a.id) }}" class="m-0">
+                                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                                <button class="btn btn-link btn-sm text-danger p-0" title="Withdraw">withdraw</button>
+                            </form>
+                        </div>
+                        {% else %}
+                        <div class="small text-muted mb-1"><i data-feather="lock" class="feather-sm me-1"></i>Private — not published</div>
+                        {% endfor %}
+                        {% set targets = publish_targets.get(paper.id, []) %}
+                        {% if targets %}
+                        <button class="btn btn-sm btn-outline-success mt-1" data-bs-toggle="collapse" data-bs-target="#pub-{{ paper.id }}">
+                            <i data-feather="send" class="feather-sm me-1"></i>Publish to a class</button>
+                        <form method="POST" action="{{ url_for('publish_paper', paper_id=paper.id) }}" class="collapse mt-2" id="pub-{{ paper.id }}">
+                            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                            <select name="class_id" class="form-select form-select-sm mb-1" required>
+                                {% for c in targets %}<option value="{{ c.id }}">{{ c.name }}</option>{% endfor %}
+                            </select>
+                            <label class="form-label small mb-0">Release (empty = now)</label>
+                            <input type="datetime-local" name="release_at" class="form-control form-control-sm mb-1">
+                            <label class="form-label small mb-0">Due (optional)</label>
+                            <input type="datetime-local" name="due_at" class="form-control form-control-sm mb-1">
+                            <input name="instructions" class="form-control form-control-sm mb-1" placeholder="Instructions for students (optional)" maxlength="2000">
+                            <button class="btn btn-sm btn-success w-100">Publish</button>
+                        </form>
+                        {% elif not current_user.is_admin %}
+                        <div class="small text-muted">You don't teach {{ paper.subject.code }} to any class, so you can't publish this paper.</div>
+                        {% endif %}
+                    </div>
                 </div>
                 <div class="card-footer">
                     <div class="d-flex justify-content-between align-items-center">
@@ -55,7 +94,7 @@
                                 <i data-feather="download" class="feather-sm me-1"></i>Download
                             </a>
                             <form method="POST" action="{{ url_for('delete_generated_paper', id=paper.id) }}" class="d-inline"
-                                  onsubmit="return confirm('Delete this generated paper? This cannot be undone.');">
+                                  onsubmit="return confirm('Delete this paper{{ ' and withdraw it from ' ~ paper.assignments|length ~ ' class(es)' if paper.assignments }}? This cannot be undone.');">
                                 <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
                                 <button type="submit" class="btn btn-outline-danger btn-sm" title="Delete paper" aria-label="Delete paper">
                                     <i data-feather="trash-2" class="feather-sm"></i>

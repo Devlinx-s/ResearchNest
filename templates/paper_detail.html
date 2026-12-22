@@ -37,12 +37,8 @@
                                 <ul class="dropdown-menu">
                                     {% if current_user.is_admin %}
                                         {% if paper.status == 'pending' %}
-                                            <li><a class="dropdown-item" href="{{ url_for('approve_paper', id=paper.id) }}">
-                                                <i data-feather="check" class="me-1"></i>Approve
-                                            </a></li>
-                                            <li><a class="dropdown-item" href="{{ url_for('reject_paper', id=paper.id) }}">
-                                                <i data-feather="x" class="me-1"></i>Reject
-                                            </a></li>
+                                            <li><form method="POST" action="{{ url_for('approve_paper', id=paper.id) }}" class="m-0"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><button type="submit" class="dropdown-item"><i data-feather="check" class="me-1"></i>Approve</button></form></li>
+                                            <li><form method="POST" action="{{ url_for('reject_paper', id=paper.id) }}" class="m-0"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><button type="submit" class="dropdown-item"><i data-feather="x" class="me-1"></i>Reject</button></form></li>
                                         {% endif %}
                                     {% endif %}
                                 </ul>
