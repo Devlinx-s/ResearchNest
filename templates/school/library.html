@@ -1,0 +1,35 @@
+{% extends "base.html" %}
+{% block title %}Past papers – {{ school_name }}{% endblock %}
+{% block content %}
+<div class="container py-4">
+    <div class="d-flex flex-wrap justify-content-between align-items-end gap-2 mb-3">
+        <div>
+            <h1 class="h3 mb-1">Past papers</h1>
+            <p class="text-muted mb-0">{% if current_user.is_student %}Past papers your teachers have shared for your subjects.{% else %}What students see: documents marked "show in students' library" for your subjects.{% endif %}</p>
+        </div>
+        <form method="GET" class="d-flex gap-2">
+            <select name="subject_id" class="form-select form-select-sm" onchange="this.form.submit()">
+                <option value="">All subjects</option>
+                {% for s in subjects %}<option value="{{ s.id }}" {{ 'selected' if subject_id == s.id }}>{{ s.code }} – {{ s.name }}</option>{% endfor %}
+            </select>
+        </form>
+    </div>
+    <div class="card"><div class="table-responsive">
+        <table class="table align-middle mb-0">
+            <thead><tr><th class="ps-3">Paper</th><th>Subject</th><th>Year</th><th class="pe-3"></th></tr></thead>
+            <tbody>
+            {% for d in docs %}
+            <tr>
+                <td class="ps-3">{{ d.title }}{% if d.semester %} <small class="text-muted">· {{ d.semester }}</small>{% endif %}</td>
+                <td><span class="badge bg-secondary me-1">{{ d.subject.code }}</span>{{ d.subject.name }}</td>
+                <td>{{ d.academic_year or '—' }}</td>
+                <td class="pe-3 text-end"><a href="{{ url_for('download_question_document', document_id=d.id) }}" class="btn btn-sm btn-outline-primary"><i data-feather="download" class="feather-sm me-1"></i>PDF</a></td>
+            </tr>
+            {% else %}
+            <tr><td colspan="4" class="text-muted ps-3 py-4">No past papers shared yet.</td></tr>
+            {% endfor %}
+            </tbody>
+        </table>
+    </div></div>
+</div>
+{% endblock %}

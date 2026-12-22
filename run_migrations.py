@@ -31,6 +31,18 @@ _ADD_COLUMNS = [
     ('question_documents', 'total_pages', 'INTEGER DEFAULT 0'),
     ('question_documents', 'processed_pages', 'INTEGER DEFAULT 0'),
     ('question_documents', 'extraction_started_at', 'DATETIME'),
+    # school roles & permissions
+    ('users', 'role', "VARCHAR(20) NOT NULL DEFAULT 'student'"),
+    ('users', 'status', "VARCHAR(20) NOT NULL DEFAULT 'active'"),
+    ('users', 'admission_no', 'VARCHAR(40)'),
+    ('users', 'must_change_password', 'BOOLEAN DEFAULT 0'),
+    ('users', 'failed_logins', 'INTEGER DEFAULT 0'),
+    ('users', 'locked_until', 'DATETIME'),
+    ('users', 'last_login_at', 'DATETIME'),
+    ('questions', 'visibility', "VARCHAR(20) NOT NULL DEFAULT 'exam'"),
+    ('question_documents', 'library_visible', 'BOOLEAN DEFAULT 0'),
+    ('generated_question_papers', 'kind', "VARCHAR(20) NOT NULL DEFAULT 'exam'"),
+    ('generated_question_papers', 'question_ids', 'TEXT'),
 ]
 
 
@@ -88,11 +100,18 @@ def migrate(db_path=DB_PATH, verbose=True):
     cur = conn.cursor()
     changes = 0
 
+    added = set()
     for table, column, ddl in _ADD_COLUMNS:
         if _table_exists(cur, table) and column not in _columns(cur, table):
             cur.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}")
             log(f"Added {table}.{column}")
+            added.add((table, column))
             changes += 1
+
+    if ('users', 'role') in added:
+        # existing accounts: admins stay admins, everyone else becomes a teacher
+        cur.execute("UPDATE users SET role = CASE WHEN is_admin = 1 THEN 'admin' ELSE 'teacher' END")
+        log(f"Assigned roles to {cur.rowcount} existing user(s)")
 
     if _table_exists(cur, 'questions') and _make_document_id_nullable(cur):
         log("Rebuilt questions table with nullable document_id")

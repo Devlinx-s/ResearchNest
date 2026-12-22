@@ -13,7 +13,12 @@ from app import app, db, socketio
 from auth import require_login, require_admin
 from models import (ResearchPaper, Department, User, DownloadLog, Keyword,
                     QuestionDocument, Question, Subject, Unit, Topic,
-                    GeneratedQuestionPaper)
+                    GeneratedQuestionPaper, SchoolClass, Enrollment, PaperAssignment,
+                    AppSetting)
+import permissions as P
+from permissions import roles_required, audit, ADMIN, TEACHER, STUDENT
+
+STAFF = (TEACHER, ADMIN)
 from forms import (UploadPaperForm, SearchForm, UserProfileForm, LoginForm,
                    SignupForm, ChangePasswordForm, UploadQuestionDocumentForm,
                    GenerateQuestionPaperForm, SubjectManagementForm,
@@ -27,14 +32,46 @@ from wtforms.validators import ValidationError as _CSRFError
 
 
 
+_PASSWORD_CHANGE_EXEMPT = {'change_password', 'logout', 'static', 'setup'}
+
+
 @app.before_request
 def make_session_permanent():
     session.permanent = True
+    # first run: no admin yet -> setup page
+    if request.endpoint not in ('setup', 'static') and not _has_admin():
+        return redirect(url_for('setup'))
+    # temporary / leaked passwords must be changed before anything else
+    if (current_user.is_authenticated and current_user.must_change_password
+            and request.endpoint not in _PASSWORD_CHANGE_EXEMPT):
+        flash('Please choose a new password before continuing.', 'warning')
+        return redirect(url_for('change_password'))
+
+
+_admin_exists = False
+
+
+def _has_admin():
+    global _admin_exists
+    if not _admin_exists:
+        _admin_exists = db.session.query(User.id).filter(User.role == ADMIN).first() is not None
+    return _admin_exists
 
 
 @app.context_processor
 def inject_user():
-    return dict(current_user=current_user, csrf_token=generate_csrf)
+    return dict(current_user=current_user, csrf_token=generate_csrf,
+                school_name=AppSetting.get('school_name'))
+
+
+@app.after_request
+def _security_headers(resp):
+    resp.headers.setdefault('X-Content-Type-Options', 'nosniff')
+    resp.headers.setdefault('X-Frame-Options', 'SAMEORIGIN')
+    resp.headers.setdefault('Referrer-Policy', 'same-origin')
+    if current_user and current_user.is_authenticated:
+        resp.headers.setdefault('Cache-Control', 'no-store')
+    return resp
 
 
 def _csrf_ok():
@@ -47,7 +84,18 @@ def _csrf_ok():
 
 
 def _can_edit_document(doc):
-    return current_user.is_admin or doc.uploader_id == current_user.id
+    return P.can_edit_document(current_user, doc)
+
+
+def _safe_next(target):
+    """Only follow ?next= to a path on this site."""
+    from urllib.parse import urlparse
+    if not target:
+        return None
+    u = urlparse(target)
+    if u.scheme or u.netloc or not target.startswith('/') or target.startswith('//'):
+        return None
+    return target
 
 
 def _start_extraction(doc_id, replace_existing=False):
@@ -60,51 +108,89 @@ def _start_extraction(doc_id, replace_existing=False):
 # ---------------------------------------------------------------------------
 # Auth
 # ---------------------------------------------------------------------------
+MAX_FAILED_LOGINS = 5
+LOCKOUT_MINUTES = 10
+
+
 @app.route('/login', methods=['GET', 'POST'])
 def login():
     if current_user.is_authenticated:
         return redirect(url_for('index'))
     form = LoginForm()
     if form.validate_on_submit():
-        user = User.query.filter_by(email=form.email.data).first()
+        email = (form.email.data or '').strip().lower()
+        user = User.query.filter(func.lower(User.email) == email).first()
+        now = datetime.now()
+        if user and user.locked_until and user.locked_until > now:
+            flash('Too many failed attempts. Try again in a few minutes.', 'error')
+            return render_template('login.html', form=form), 429
         if user and user.check_password(form.password.data):
+            if user.status == User.STATUS_PENDING:
+                flash('Your account is waiting for approval by your teacher.', 'warning')
+                return render_template('login.html', form=form)
+            if user.status != User.STATUS_ACTIVE:
+                flash('This account has been deactivated. Contact the school administrator.', 'error')
+                return render_template('login.html', form=form)
+            user.failed_logins, user.locked_until, user.last_login_at = 0, None, now
+            session.clear()                      # no session fixation
             login_user(user)
+            audit('login', user, user=user)
+            db.session.commit()
             flash(f'Welcome back, {user.first_name}!', 'success')
-            next_page = request.args.get('next')
-            return redirect(next_page) if next_page else redirect(url_for('index'))
+            return redirect(_safe_next(request.args.get('next')) or url_for('index'))
+        if user:
+            user.failed_logins = (user.failed_logins or 0) + 1
+            if user.failed_logins >= MAX_FAILED_LOGINS:
+                user.locked_until = now + timedelta(minutes=LOCKOUT_MINUTES)
+                user.failed_logins = 0
+                audit('login_locked', user, user=user)
+            db.session.commit()
         flash('Invalid email or password.', 'error')
     return render_template('login.html', form=form)
 
 
 @app.route('/signup', methods=['GET', 'POST'])
 def signup():
+    """Students only, with a class join code. Accounts start pending."""
     if current_user.is_authenticated:
         return redirect(url_for('index'))
     form = SignupForm()
     if form.validate_on_submit():
-        if User.query.filter_by(email=form.email.data).first():
-            flash('Email already registered.', 'error')
+        code = (form.join_code.data or '').strip().upper()
+        klass = SchoolClass.query.filter(func.upper(SchoolClass.join_code) == code).first() if code else None
+        if not klass or not klass.join_open():
+            flash('That join code is not valid. Check it with your teacher.', 'error')
             return render_template('signup.html', form=form)
-        user = User(
-            email=form.email.data,
-            first_name=form.first_name.data,
-            last_name=form.last_name.data or '',
-            department=form.department.data or '',
-            year=form.year.data,
-        )
+        email = form.email.data.strip().lower()
+        if User.query.filter(func.lower(User.email) == email).first():
+            flash('An account with this email already exists.', 'error')
+            return render_template('signup.html', form=form)
+        user = User(email=email, first_name=form.first_name.data.strip(),
+                    last_name=form.last_name.data.strip(),
+                    admission_no=form.admission_no.data.strip(),
+                    status=User.STATUS_PENDING)
+        user.set_role(STUDENT)
         user.set_password(form.password.data)
         db.session.add(user)
+        db.session.flush()
+        db.session.add(Enrollment(student_id=user.id, class_id=klass.id))
+        audit('student_signup', user, f'class {klass.name}', user=user)
         db.session.commit()
-        flash('Registration successful! You can now log in.', 'success')
+        flash(f'Request sent. Your teacher for {klass.name} must approve your account before you can log in.',
+              'success')
         return redirect(url_for('login'))
     return render_template('signup.html', form=form)
 
 
-@app.route('/logout')
+@app.route('/logout', methods=['POST'])
 def logout():
+    if current_user.is_authenticated:
+        audit('logout', current_user)
+        db.session.commit()
     logout_user()
+    session.clear()
     flash('Logged out successfully.', 'success')
-    return redirect(url_for('index'))
+    return redirect(url_for('login'))
 
 
 # ---------------------------------------------------------------------------
@@ -112,52 +198,46 @@ def logout():
 # ---------------------------------------------------------------------------
 @app.route('/')
 def index():
-    if current_user.is_authenticated:
-        recent_papers = (ResearchPaper.query
-                         .filter_by(status='approved')
-                         .order_by(desc(ResearchPaper.uploaded_at))
-                         .limit(5).all())
-        total_papers = ResearchPaper.query.filter_by(status='approved').count()
-        total_downloads = (db.session.query(func.sum(ResearchPaper.download_count))
-                           .scalar() or 0)
-        popular_papers = (ResearchPaper.query
-                          .filter_by(status='approved')
-                          .order_by(desc(ResearchPaper.download_count))
-                          .limit(5).all())
-        # question bank overview
-        q_total = db.session.query(func.count(Question.id)).scalar() or 0
-        q_uncat = db.session.query(func.count(Question.id)).filter(Question.unit_id.is_(None)).scalar() or 0
-        n_docs = db.session.query(func.count(QuestionDocument.id)).scalar() or 0
-        per_subject = dict(db.session.query(QuestionDocument.subject_id, func.count(Question.id))
-                           .join(Question, Question.document_id == QuestionDocument.id)
-                           .group_by(QuestionDocument.subject_id).all())
-        units_per_subject = dict(db.session.query(Unit.subject_id, func.count(Unit.id))
-                                 .group_by(Unit.subject_id).all())
-        subject_stats = sorted(
-            [{'subject': sub, 'questions': per_subject.get(sub.id, 0), 'units': units_per_subject.get(sub.id, 0)}
-             for sub in Subject.query.order_by(Subject.code).all()],
-            key=lambda r: (-r['questions'], r['subject'].code))
-        gen_q = GeneratedQuestionPaper.query
-        if not current_user.is_admin:
-            gen_q = gen_q.filter_by(generated_by=current_user.id)
-        recent_generated = gen_q.order_by(desc(GeneratedQuestionPaper.generated_at)).limit(5).all()
-        return render_template('index.html',
-                               recent_papers=recent_papers,
-                               popular_papers=popular_papers,
-                               total_papers=total_papers,
-                               total_downloads=total_downloads,
-                               q_total=q_total, q_uncat=q_uncat, n_docs=n_docs,
-                               n_generated=gen_q.count(),
-                               subject_stats=subject_stats,
-                               recent_generated=recent_generated)
-    return render_template('index.html')
+    if not current_user.is_authenticated:
+        return render_template('index.html')
+    if current_user.is_student:
+        return redirect(url_for('student_dashboard'))
+
+    user = current_user
+    sids = P.subject_ids_for(user)              # None = all (admin)
+    subjects = P.subjects_query(user).all()
+    qq = P.questions_query(user)
+    q_total = qq.count()
+    q_uncat = qq.filter(Question.unit_id.is_(None)).count()
+    n_docs = P.documents_query(user).count()
+    per_subject = dict(db.session.query(QuestionDocument.subject_id, func.count(Question.id))
+                       .join(Question, Question.document_id == QuestionDocument.id)
+                       .group_by(QuestionDocument.subject_id).all())
+    units_per_subject = dict(db.session.query(Unit.subject_id, func.count(Unit.id))
+                             .group_by(Unit.subject_id).all())
+    subject_stats = sorted(
+        [{'subject': sub, 'questions': per_subject.get(sub.id, 0), 'units': units_per_subject.get(sub.id, 0)}
+         for sub in subjects],
+        key=lambda r: (-r['questions'], r['subject'].code))
+    gen_q = P.papers_query(user)
+    recent_generated = gen_q.order_by(desc(GeneratedQuestionPaper.generated_at)).limit(5).all()
+    pending_students = P.students_query(user).filter(User.status == User.STATUS_PENDING).count()
+    my_classes = P.classes_query(user).filter(SchoolClass.is_active.is_(True)).all()
+    return render_template('index.html',
+                           q_total=q_total, q_uncat=q_uncat, n_docs=n_docs,
+                           n_generated=gen_q.count(),
+                           subject_stats=subject_stats,
+                           recent_generated=recent_generated,
+                           pending_students=pending_students,
+                           my_classes=my_classes,
+                           has_assignments=sids is None or bool(sids))
 
 
 # ---------------------------------------------------------------------------
 # Research paper upload / search / download
 # ---------------------------------------------------------------------------
 @app.route('/upload', methods=['GET', 'POST'])
-@require_login
+@roles_required(*STAFF)
 def upload_paper():
     form = UploadPaperForm()
     if form.validate_on_submit():
@@ -221,7 +301,7 @@ def upload_paper():
 
 
 @app.route('/bulk-upload', methods=['POST'])
-@require_login
+@roles_required(*STAFF)
 def bulk_upload_papers():
     if 'files' not in request.files:
         return jsonify({'success': False, 'error': 'No files uploaded'}), 400
@@ -283,6 +363,7 @@ def bulk_upload_papers():
 
 
 @app.route('/search')
+@roles_required(*STAFF)
 def search():
     form = SearchForm(request.args)
     query = ResearchPaper.query.filter_by(status='approved')
@@ -311,6 +392,7 @@ def search():
 
 
 @app.route('/paper/<int:id>')
+@roles_required(*STAFF)
 def paper_detail(id):
     paper = ResearchPaper.query.get_or_404(id)
     if paper.status != 'approved':
@@ -322,7 +404,7 @@ def paper_detail(id):
 
 
 @app.route('/download/<int:id>')
-@require_login
+@roles_required(*STAFF)
 def download_paper(id):
     paper = ResearchPaper.query.get_or_404(id)
     if paper.status != 'approved' and paper.uploader_id != current_user.id and not current_user.is_admin:
@@ -340,7 +422,7 @@ def download_paper(id):
 
 
 @app.route('/my-papers')
-@require_login
+@roles_required(*STAFF)
 def my_papers():
     papers = (ResearchPaper.query
               .filter_by(uploader_id=current_user.id)
@@ -369,7 +451,12 @@ def change_password():
     form = ChangePasswordForm()
     if form.validate_on_submit():
         if current_user.check_password(form.current_password.data):
+            if form.new_password.data == form.current_password.data:
+                flash('Choose a password different from the current one.', 'error')
+                return render_template('change_password.html', form=form)
             current_user.set_password(form.new_password.data)
+            current_user.must_change_password = False
+            audit('password_changed', current_user)
             db.session.commit()
             flash('Password changed successfully!', 'success')
             return redirect(url_for('profile'))
@@ -386,6 +473,7 @@ def admin_dashboard():
     return render_template('admin_dashboard.html',
                            total_papers=ResearchPaper.query.count(),
                            total_users=User.query.count(),
+                           pending_users=User.query.filter_by(status=User.STATUS_PENDING).count(),
                            total_downloads=db.session.query(func.sum(ResearchPaper.download_count)).scalar() or 0,
                            pending_papers=ResearchPaper.query.filter_by(status='pending').count(),
                            recent_papers=ResearchPaper.query.order_by(desc(ResearchPaper.uploaded_at)).limit(5).all())
@@ -404,52 +492,11 @@ def admin_papers():
                            status_filter=status_filter, format_file_size=format_file_size)
 
 
-@app.route('/admin/users')
-@require_admin
-def admin_users():
-    page = request.args.get('page', 1, type=int)
-    pag = User.query.order_by(desc(User.created_at)).paginate(page=page, per_page=20, error_out=False)
-    return render_template('admin_users.html', users=pag, form=SignupForm())
-
-
-@app.route('/admin/users/add', methods=['GET', 'POST'])
-@require_admin
-def admin_add_user():
-    form = SignupForm()
-    if form.validate_on_submit():
-        if User.query.filter_by(email=form.email.data).first():
-            flash('Email already registered.', 'error')
-            return redirect(url_for('admin_users'))
-        user = User(email=form.email.data, first_name=form.first_name.data,
-                    last_name=form.last_name.data or '', department=form.department.data or '',
-                    year=form.year.data)
-        user.set_password(form.password.data)
-        db.session.add(user)
-        db.session.commit()
-        flash('User added successfully!', 'success')
-        return redirect(url_for('admin_users'))
-    page = request.args.get('page', 1, type=int)
-    pag = User.query.order_by(desc(User.created_at)).paginate(page=page, per_page=20, error_out=False)
-    return render_template('admin_users.html', users=pag, form=form)
-
-
-@app.route('/admin/users/delete/<int:user_id>', methods=['POST'])
-@require_admin
-def admin_delete_user(user_id):
-    user = User.query.get_or_404(user_id)
-    if user.id == current_user.id:
-        flash('Cannot delete your own account.', 'error')
-        return redirect(url_for('admin_users'))
-    db.session.delete(user)
-    db.session.commit()
-    flash('User deleted.', 'success')
-    return redirect(url_for('admin_users'))
-
-
-@app.route('/admin/approve/<int:id>')
+@app.route('/admin/approve/<int:id>', methods=['POST'])
 @require_admin
 def approve_paper(id):
     paper = ResearchPaper.query.get_or_404(id)
+    audit('research_paper_approved', paper)
     paper.status = 'approved'
     paper.approved_at = datetime.now()
     db.session.commit()
@@ -457,24 +504,15 @@ def approve_paper(id):
     return redirect(url_for('admin_papers'))
 
 
-@app.route('/admin/reject/<int:id>')
+@app.route('/admin/reject/<int:id>', methods=['POST'])
 @require_admin
 def reject_paper(id):
     paper = ResearchPaper.query.get_or_404(id)
+    audit('research_paper_rejected', paper)
     paper.status = 'rejected'
     db.session.commit()
     flash(f'Paper "{paper.title}" rejected.', 'warning')
     return redirect(url_for('admin_papers'))
-
-
-@app.route('/admin/toggle-admin/<user_id>')
-@require_admin
-def toggle_user_admin(user_id):
-    user = User.query.get_or_404(user_id)
-    user.is_admin = not user.is_admin
-    db.session.commit()
-    flash(f'Admin {"granted" if user.is_admin else "revoked"} for {user.email}', 'success')
-    return redirect(url_for('admin_users'))
 
 
 # Analytics API
@@ -520,16 +558,16 @@ def api_top_keywords():
 # Question documents
 # ---------------------------------------------------------------------------
 @app.route('/questions')
-@require_login
+@roles_required(*STAFF)
 def question_documents():
     page = request.args.get('page', 1, type=int)
     subject_id = request.args.get('subject_id', type=int)
-    q = QuestionDocument.query
+    q = P.documents_query(current_user)
     if subject_id:
         q = q.filter_by(subject_id=subject_id)
     docs = q.order_by(desc(QuestionDocument.uploaded_at)).paginate(
         page=page, per_page=10, error_out=False)
-    subjects = Subject.query.order_by(Subject.code).all()
+    subjects = P.subjects_query(current_user).all()
     ids = [d.id for d in docs.items]
     uncat = dict(db.session.query(Question.document_id, func.count(Question.id))
                  .filter(Question.document_id.in_(ids), Question.unit_id.is_(None))
@@ -557,15 +595,20 @@ def process_question_document_async(flask_app, doc_id, replace_existing=False):
 
 
 @app.route('/questions/upload', methods=['GET', 'POST'])
-@require_login
+@roles_required(*STAFF)
 def upload_question_document():
     form = UploadQuestionDocumentForm()
-    form.subject_id.choices = [(s.id, s.name) for s in Subject.query.order_by('name').all()]
+    form.subject_id.choices = [(s.id, f"{s.code} - {s.name}") for s in
+                               P.subjects_query(current_user).order_by(None).order_by(Subject.name).all()]
+    if not form.subject_id.choices:
+        flash('You are not assigned to any subject yet. Ask the administrator to assign you.', 'warning')
 
     if form.validate_on_submit():
         try:
             file = form.file.data
-            subject = Subject.query.get(form.subject_id.data)
+            subject = db.session.get(Subject, form.subject_id.data)
+            if not subject or not P.can_manage_subject(current_user, subject.id):
+                abort(404)
             filename, file_path = _save_question_document_file(file, subject, form.academic_year.data)
 
             if not filename or not file_path or not os.path.exists(file_path):
@@ -588,6 +631,8 @@ def upload_question_document():
                 total_questions=0,
             )
             db.session.add(doc)
+            db.session.flush()
+            audit('document_uploaded', doc, f'{subject.code}: {doc.title}')
             db.session.commit()
 
             _start_extraction(doc.id)
@@ -597,6 +642,8 @@ def upload_question_document():
 
         except Exception as e:
             db.session.rollback()
+            if getattr(e, 'code', None) == 404:
+                raise
             app.logger.error(f"Upload error: {e}", exc_info=True)
             flash('An error occurred during upload. Please try again.', 'error')
 
@@ -608,11 +655,9 @@ def upload_question_document():
 # ---------------------------------------------------------------------------
 def _doc_status_response(document_id):
     """Shared logic for both status endpoint URLs."""
-    doc = QuestionDocument.query.get(document_id)
-    if not doc:
+    doc = db.session.get(QuestionDocument, document_id)
+    if not doc or not P.can_edit_document(current_user, doc):
         return jsonify({'status': 'error', 'message': 'Document not found'}), 404
-    if not current_user.is_admin and doc.uploader_id != current_user.id:
-        return jsonify({'status': 'error', 'message': 'Forbidden'}), 403
 
     info = doc.get_status_info()
     n_questions = db.session.query(func.count(Question.id)).filter(Question.document_id == doc.id).scalar() or 0
@@ -638,33 +683,30 @@ def _doc_status_response(document_id):
 
 # Route used by the polling JS in extraction_status.html  (/questions/<id>/status)
 @app.route('/questions/<int:document_id>/status')
-@require_login
+@roles_required(*STAFF)
 def get_question_document_status(document_id):
     return _doc_status_response(document_id)
 
 
 # Route used by extraction_status.js (/api/questions/<id>/status)
 @app.route('/api/questions/<int:document_id>/status')
-@require_login
+@roles_required(*STAFF)
 def api_get_question_document_status(document_id):
     return _doc_status_response(document_id)
 
 
 @app.route('/questions/<int:document_id>/extraction-status')
-@require_login
+@roles_required(*STAFF)
 def question_extraction_status(document_id):
-    doc = QuestionDocument.query.get_or_404(document_id)
-    if not current_user.is_admin and doc.uploader_id != current_user.id:
-        flash('Access denied.', 'error')
-        return redirect(url_for('question_documents'))
+    doc = P.get_or_404(QuestionDocument, document_id, P.can_edit_document)
     return render_template('questions/extraction_status.html',
                            document_id=document_id, document=doc)
 
 
 @app.route('/questions/<int:document_id>')
-@require_login
+@roles_required(*STAFF)
 def question_document_detail(document_id):
-    document = QuestionDocument.query.get_or_404(document_id)
+    document = P.get_or_404(QuestionDocument, document_id, P.can_view_document)
     questions = (Question.query
                  .filter_by(document_id=document_id)
                  .order_by(Question.id)
@@ -675,16 +717,16 @@ def question_document_detail(document_id):
     uncategorised = sum(1 for q in questions if not q.unit_id)
     return render_template('questions/detail.html', document=document, questions=questions,
                            units=units, topics=topics, uncategorised=uncategorised,
-                           subjects=Subject.query.order_by(Subject.name).all(),
+                           subjects=[s for s in P.subjects_query(current_user).all()],
                            can_edit=_can_edit_document(document))
 
 
 @app.route('/questions/<int:document_id>/reextract', methods=['POST'])
-@require_login
+@roles_required(*STAFF)
 def reextract_question_document(document_id):
     """Throw away this document's questions and run extraction again."""
-    doc = QuestionDocument.query.get_or_404(document_id)
-    if not _can_edit_document(doc) or not _csrf_ok():
+    doc = P.get_or_404(QuestionDocument, document_id, P.can_edit_document)
+    if not _csrf_ok():
         flash('Not allowed.', 'error')
         return redirect(url_for('question_document_detail', document_id=document_id))
     if doc.extraction_status in (QuestionDocument.STATUS_PROCESSING,
@@ -693,6 +735,7 @@ def reextract_question_document(document_id):
         flash('Extraction is already running.', 'warning')
         return redirect(url_for('question_extraction_status', document_id=document_id))
     doc.extraction_started_at = None
+    audit('document_reextracted', doc)
     doc.update_status(QuestionDocument.STATUS_PENDING, 'Queued for re-extraction…', 0)
     _start_extraction(doc.id, replace_existing=True)
     flash('Re-extraction started.', 'info')
@@ -700,11 +743,11 @@ def reextract_question_document(document_id):
 
 
 @app.route('/questions/<int:document_id>/recategorize', methods=['POST'])
-@require_login
+@roles_required(*STAFF)
 def recategorize_question_document(document_id):
     """Re-run unit/topic matching (e.g. after adding units). Keeps manual choices."""
-    doc = QuestionDocument.query.get_or_404(document_id)
-    if not _can_edit_document(doc) or not _csrf_ok():
+    doc = P.get_or_404(QuestionDocument, document_id, P.can_edit_document)
+    if not _csrf_ok():
         flash('Not allowed.', 'error')
         return redirect(url_for('question_document_detail', document_id=document_id))
     result = QuestionExtractor().recategorise(doc.subject_id, list(doc.questions))
@@ -720,21 +763,25 @@ def recategorize_question_document(document_id):
 
 
 @app.route('/questions/<int:document_id>/move', methods=['POST'])
-@require_login
+@roles_required(*STAFF)
 def move_question_document(document_id):
     """File the document and its questions under a different subject."""
-    doc = QuestionDocument.query.get_or_404(document_id)
-    if not _can_edit_document(doc) or not _csrf_ok():
+    doc = P.get_or_404(QuestionDocument, document_id, P.can_edit_document)
+    if not _csrf_ok():
         flash('Not allowed.', 'error')
         return redirect(url_for('question_document_detail', document_id=document_id))
     new_subject = db.session.get(Subject, request.form.get('subject_id', type=int) or 0)
+    if new_subject and not P.can_manage_subject(current_user, new_subject.id):
+        new_subject = None
     if not new_subject:
         flash('Choose a subject.', 'error')
     elif new_subject.id == doc.subject_id:
         flash(f'The document is already filed under {new_subject.name}.', 'info')
     else:
         try:
+            old_code = doc.subject.code
             assigned, total = QuestionExtractor().move_document(doc, new_subject.id)
+            audit('document_moved', doc, f'{old_code} -> {new_subject.code}')
             db.session.commit()
             flash(f'Moved to {new_subject.name}. {assigned} of {total} questions matched a unit.'
                   + ('' if new_subject.units else ' This subject has no units yet.'), 'success')
@@ -746,14 +793,15 @@ def move_question_document(document_id):
 
 
 @app.route('/questions/<int:document_id>/delete', methods=['POST'])
-@require_login
+@roles_required(*STAFF)
 def delete_question_document(document_id):
-    doc = QuestionDocument.query.get_or_404(document_id)
-    if not _can_edit_document(doc) or not _csrf_ok():
+    doc = P.get_or_404(QuestionDocument, document_id, P.can_edit_document)
+    if not _csrf_ok():
         flash('Not allowed.', 'error')
         return redirect(url_for('question_document_detail', document_id=document_id))
     path = doc.file_path
     fig_dir = QuestionExtractor.figure_dir(doc.id)
+    audit('document_deleted', doc, doc.title)
     db.session.delete(doc)          # cascades to its questions
     db.session.commit()
     try:
@@ -768,6 +816,29 @@ def delete_question_document(document_id):
     return redirect(url_for('question_documents'))
 
 
+@app.route('/questions/<int:document_id>/sharing', methods=['POST'])
+@roles_required(*STAFF)
+def document_sharing(document_id):
+    """Library flag for the whole document, and/or practice visibility for all its questions."""
+    doc = P.get_or_404(QuestionDocument, document_id, P.can_edit_document)
+    if not _csrf_ok():
+        abort(400)
+    if 'library_visible' in request.form:
+        doc.library_visible = request.form.get('library_visible') == '1'
+        audit('document_library', doc, 'shown to students' if doc.library_visible else 'hidden from students')
+        flash('Students taking this subject can now see this paper in their library.'
+              if doc.library_visible else 'Paper removed from the students\' library.', 'success')
+    if request.form.get('visibility') in ('exam', 'practice'):
+        vis = request.form['visibility']
+        n = Question.query.filter_by(document_id=doc.id).update({'visibility': vis}, synchronize_session=False)
+        audit('document_visibility', doc, f'{n} questions -> {vis}')
+        flash(f'{n} questions set to "{vis}".' + (' Students can now get them in practice papers.'
+                                                   if vis == 'practice' else ' Students will not see them.'),
+              'success')
+    db.session.commit()
+    return redirect(url_for('question_document_detail', document_id=doc.id))
+
+
 @app.template_filter('figure_count')
 def _figure_count(raw):
     from question_processor import _image_list
@@ -779,7 +850,7 @@ def _figure_count(raw):
 def question_figure(question_id, index):
     """Serve a figure cropped from the paper (only files inside the upload folder)."""
     from question_processor import _image_list
-    q = Question.query.get_or_404(question_id)
+    q = P.get_or_404(Question, question_id, P.can_view_question_figure)
     paths = _image_list(q.image_paths)
     if index >= len(paths):
         abort(404)
@@ -787,16 +858,18 @@ def question_figure(question_id, index):
     path = os.path.realpath(paths[index])
     if not path.startswith(root + os.sep) or not os.path.isfile(path):
         abort(404)
-    return send_file(path, mimetype='image/png', max_age=3600)
+    resp = send_file(path, mimetype='image/png', max_age=3600)
+    resp.headers['Cache-Control'] = 'private, max-age=3600'
+    return resp
 
 
 @app.route('/api/questions/<int:question_id>/assign', methods=['POST'])
-@require_login
+@roles_required(*STAFF)
 def api_assign_question(question_id):
-    """Manually set a question's unit / topic / marks / difficulty (JSON)."""
-    q = Question.query.get_or_404(question_id)
-    if q.document and not _can_edit_document(q.document) or (not q.document and not current_user.is_admin):
-        return jsonify({'error': 'Forbidden'}), 403
+    """Manually set a question's unit / topic / marks / difficulty / visibility (JSON)."""
+    q = db.session.get(Question, question_id)
+    if not q or not P.can_edit_question(current_user, q):
+        return jsonify({'error': 'Not found'}), 404
     if not _csrf_ok():
         return jsonify({'error': 'Invalid CSRF token'}), 400
     data = request.get_json(silent=True) or {}
@@ -828,31 +901,40 @@ def api_assign_question(question_id):
         q.marks = marks
     if data.get('difficulty_level') in ('easy', 'medium', 'hard'):
         q.difficulty_level = data['difficulty_level']
+    if data.get('visibility') in ('exam', 'practice'):
+        q.visibility = data['visibility']
     db.session.commit()
     return jsonify({'ok': True, 'unit_id': q.unit_id, 'topic_id': q.topic_id,
-                    'marks': q.marks, 'difficulty_level': q.difficulty_level})
+                    'marks': q.marks, 'difficulty_level': q.difficulty_level,
+                    'visibility': q.visibility})
 
 
 @app.route('/questions/<int:document_id>/download')
 @require_login
 def download_question_document(document_id):
-    document = QuestionDocument.query.get_or_404(document_id)
+    document = P.get_or_404(QuestionDocument, document_id, P.can_view_document)
     try:
         return send_file(document.file_path, as_attachment=True,
                          download_name=document.original_filename,
                          mimetype='application/pdf')
     except FileNotFoundError:
         flash('File not found.', 'error')
-        return redirect(url_for('question_document_detail', document_id=document_id))
+        return redirect(url_for('index'))
 
 
 # ---------------------------------------------------------------------------
 # Paper generation
 # ---------------------------------------------------------------------------
 @app.route('/generate-paper', methods=['GET', 'POST'])
-@require_login
+@roles_required(*STAFF)
 def generate_question_paper():
     form = GenerateQuestionPaperForm()
+    form.subject_id.choices = [(0, 'Select Subject')] + [
+        (sub.id, f"{sub.code} - {sub.name}") for sub in P.subjects_query(current_user).all()]
+    if request.method == 'POST' and form.subject_id.data and \
+            not P.can_manage_subject(current_user, form.subject_id.data):
+        abort(404)
+    kind = request.form.get('kind') if request.form.get('kind') in ('exam', 'revision') else 'exam'
     is_ajax = request.headers.get('X-Requested-With') == 'XMLHttpRequest'
     is_preview = is_ajax and request.form.get('preview') == 'true'
 
@@ -920,8 +1002,11 @@ def generate_question_paper():
                     duration_minutes=form.duration_minutes.data,
                     filename=filename, file_path=file_path,
                     generated_by=current_user.id,
+                    kind=kind, question_ids=json.dumps(info['question_ids']),
                 )
                 db.session.add(paper)
+                db.session.flush()
+                audit('paper_generated', paper, f'{kind}, {info["selected_marks"]} marks')
                 db.session.commit()
                 for w in info['warnings']:
                     flash(w, 'warning')
@@ -938,7 +1023,7 @@ def generate_question_paper():
                         if hasattr(form, f)) or 'Invalid request'
         return jsonify({'error': msg, 'errors': errors}), 400
 
-    return render_template('questions/generate.html', form=form)
+    return render_template('questions/generate.html', form=form, kind=kind)
 
 
 def _no_questions_message(subject_id, unit_ids):
@@ -964,8 +1049,11 @@ def _no_questions_message(subject_id, unit_ids):
 @app.route('/generated-papers/<int:id>/download')
 @require_login
 def download_generated_paper(id):
-    paper = GeneratedQuestionPaper.query.get_or_404(id)
-    paper.download_count += 1
+    paper = P.get_or_404(GeneratedQuestionPaper, id, P.can_view_paper)
+    root = os.path.realpath(app.config['UPLOAD_FOLDER'])
+    if not os.path.realpath(paper.file_path or '').startswith(root + os.sep):
+        abort(404)
+    paper.download_count = (paper.download_count or 0) + 1
     db.session.commit()
     try:
         return send_file(paper.file_path, as_attachment=True,
@@ -973,17 +1061,19 @@ def download_generated_paper(id):
                          mimetype='application/pdf')
     except FileNotFoundError:
         flash('File not found.', 'error')
-        return redirect(url_for('my_generated_papers'))
+        return redirect(url_for('index'))
 
 
 @app.route('/generated-papers/<int:id>/delete', methods=['POST'])
 @require_login
 def delete_generated_paper(id):
-    paper = GeneratedQuestionPaper.query.get_or_404(id)
-    if not (current_user.is_admin or paper.generated_by == current_user.id) or not _csrf_ok():
-        flash('Not allowed.', 'error')
-        return redirect(url_for('my_generated_papers'))
+    paper = P.get_or_404(GeneratedQuestionPaper, id, P.can_delete_paper)
+    back = url_for('student_practice') if current_user.is_student else url_for('my_generated_papers')
+    if not _csrf_ok():
+        flash('Your session expired — please try again.', 'error')
+        return redirect(back)
     path, title = paper.file_path, paper.title
+    audit('paper_deleted', paper, title)
     db.session.delete(paper)
     db.session.commit()
     root = os.path.realpath(app.config['UPLOAD_FOLDER'])
@@ -993,17 +1083,28 @@ def delete_generated_paper(id):
     except OSError:
         pass
     flash(f'Deleted "{title}".', 'success')
-    return redirect(url_for('my_generated_papers'))
+    return redirect(back)
 
 
 @app.route('/my-generated-papers')
-@require_login
+@roles_required(*STAFF)
 def my_generated_papers():
     papers = (GeneratedQuestionPaper.query
-              .filter_by(generated_by=current_user.id)
+              .filter(GeneratedQuestionPaper.generated_by == current_user.id,
+                      GeneratedQuestionPaper.kind != 'practice')
               .order_by(desc(GeneratedQuestionPaper.generated_at)).all())
     unit_names = {u.id: u.name for u in Unit.query.all()}
-    return render_template('questions/my_generated.html', papers=papers, unit_names=unit_names)
+    # classes each paper can be published to (teacher: classes taught that subject)
+    publish_targets = {}
+    for p in papers:
+        if current_user.is_admin:
+            publish_targets[p.id] = SchoolClass.query.filter_by(is_active=True).order_by(SchoolClass.name).all()
+        else:
+            cids = P.teacher_class_ids(current_user, p.subject_id)
+            publish_targets[p.id] = (SchoolClass.query.filter(SchoolClass.id.in_(cids), SchoolClass.is_active.is_(True))
+                                     .order_by(SchoolClass.name).all() if cids else [])
+    return render_template('questions/my_generated.html', papers=papers, unit_names=unit_names,
+                           publish_targets=publish_targets, now=datetime.now())
 
 
 # ---------------------------------------------------------------------------
@@ -1038,23 +1139,39 @@ def _flash_form_errors(form):
         flash(f'{label}: {errs[0]}', 'error')
 
 
+def _scoped_unit_form(form):
+    form.subject_id.choices = [(sub.id, f"{sub.code} - {sub.name}") for sub in P.subjects_query(current_user).all()]
+    return form
+
+
+def _scoped_topic_form(form):
+    sids = P.subject_ids_for(current_user)
+    q = Unit.query.join(Subject)
+    if sids is not None:
+        q = q.filter(Unit.subject_id.in_(sids or [-1]))
+    form.unit_id.choices = [(u.id, f"{u.subject.code} - {u.name}") for u in q.order_by(Subject.code, Unit.order_index)]
+    return form
+
+
 @app.route('/admin/units')
-@require_admin
+@roles_required(*STAFF)
 def manage_units():
-    subjects = Subject.query.order_by(Subject.name).all()
+    subjects = P.subjects_query(current_user).order_by(None).order_by(Subject.name).all()
     q_counts = dict(db.session.query(Question.unit_id, func.count(Question.id))
                     .filter(Question.unit_id.isnot(None)).group_by(Question.unit_id).all())
-    form = UnitManagementForm()
+    form = _scoped_unit_form(UnitManagementForm())
     if request.args.get('subject_id', type=int):
         form.subject_id.data = request.args.get('subject_id', type=int)
     return render_template('admin/units.html', subjects=subjects, q_counts=q_counts, form=form)
 
 
 @app.route('/admin/units/add', methods=['POST'])
-@require_admin
+@roles_required(*STAFF)
 def add_unit():
-    form = UnitManagementForm()
+    form = _scoped_unit_form(UnitManagementForm())
     if form.validate_on_submit():
+        if not P.can_manage_subject(current_user, form.subject_id.data):
+            abort(404)
         db.session.add(Unit(name=form.name.data.strip(), description=form.description.data,
                             subject_id=form.subject_id.data, order_index=form.order_index.data))
         db.session.commit()
@@ -1065,10 +1182,18 @@ def add_unit():
     return redirect(url_for('manage_units', subject_id=form.subject_id.data))
 
 
+def _can_manage_unit(user, unit):
+    return P.can_manage_subject(user, unit.subject_id)
+
+
+def _can_manage_topic(user, topic):
+    return P.can_manage_subject(user, topic.unit.subject_id)
+
+
 @app.route('/admin/units/<int:unit_id>/edit', methods=['POST'])
-@require_admin
+@roles_required(*STAFF)
 def edit_unit(unit_id):
-    unit = Unit.query.get_or_404(unit_id)
+    unit = P.get_or_404(Unit, unit_id, _can_manage_unit)
     if not _csrf_ok():
         flash('Invalid form submission.', 'error')
     elif not (request.form.get('name') or '').strip():
@@ -1083,9 +1208,9 @@ def edit_unit(unit_id):
 
 
 @app.route('/admin/units/<int:unit_id>/delete', methods=['POST'])
-@require_admin
+@roles_required(*STAFF)
 def delete_unit(unit_id):
-    unit = Unit.query.get_or_404(unit_id)
+    unit = P.get_or_404(Unit, unit_id, _can_manage_unit)
     if not _csrf_ok():
         flash('Invalid form submission.', 'error')
         return redirect(url_for('manage_units'))
@@ -1096,6 +1221,7 @@ def delete_unit(unit_id):
         .update({'unit_id': None, 'topic_id': None, 'unit_confidence': 0.0,
                  'topic_confidence': 0.0}, synchronize_session=False)
     subject_id, name = unit.subject_id, unit.name
+    audit('unit_deleted', unit, name)
     db.session.delete(unit)     # cascades to topics
     db.session.commit()
     flash(f'Unit "{name}" and its topics deleted; its questions are now uncategorised.', 'success')
@@ -1103,21 +1229,21 @@ def delete_unit(unit_id):
 
 
 @app.route('/admin/topics')
-@require_admin
+@roles_required(*STAFF)
 def manage_topics():
-    subjects = Subject.query.order_by(Subject.name).all()
+    subjects = P.subjects_query(current_user).order_by(None).order_by(Subject.name).all()
     q_counts = dict(db.session.query(Question.topic_id, func.count(Question.id))
                     .filter(Question.topic_id.isnot(None)).group_by(Question.topic_id).all())
-    form = TopicManagementForm()
+    form = _scoped_topic_form(TopicManagementForm())
     if request.args.get('unit_id', type=int):
         form.unit_id.data = request.args.get('unit_id', type=int)
     return render_template('admin/topics.html', subjects=subjects, q_counts=q_counts, form=form)
 
 
 @app.route('/admin/topics/add', methods=['POST'])
-@require_admin
+@roles_required(*STAFF)
 def add_topic():
-    form = TopicManagementForm()
+    form = _scoped_topic_form(TopicManagementForm())
     if form.validate_on_submit():
         db.session.add(Topic(name=form.name.data.strip(), description=form.description.data,
                              unit_id=form.unit_id.data, difficulty_level=form.difficulty_level.data))
@@ -1129,9 +1255,9 @@ def add_topic():
 
 
 @app.route('/admin/topics/<int:topic_id>/edit', methods=['POST'])
-@require_admin
+@roles_required(*STAFF)
 def edit_topic(topic_id):
-    topic = Topic.query.get_or_404(topic_id)
+    topic = P.get_or_404(Topic, topic_id, _can_manage_topic)
     if not _csrf_ok():
         flash('Invalid form submission.', 'error')
     elif not (request.form.get('name') or '').strip():
@@ -1145,9 +1271,9 @@ def edit_topic(topic_id):
 
 
 @app.route('/admin/topics/<int:topic_id>/delete', methods=['POST'])
-@require_admin
+@roles_required(*STAFF)
 def delete_topic(topic_id):
-    topic = Topic.query.get_or_404(topic_id)
+    topic = P.get_or_404(Topic, topic_id, _can_manage_topic)
     if not _csrf_ok():
         flash('Invalid form submission.', 'error')
         return redirect(url_for('manage_topics'))
@@ -1163,9 +1289,40 @@ def delete_topic(topic_id):
 # ---------------------------------------------------------------------------
 # Question CRUD
 # ---------------------------------------------------------------------------
+def _scoped_question_form(form):
+    sids = P.subject_ids_for(current_user)
+    subs = P.subjects_query(current_user).all()
+    form.subject_id.choices = [(0, 'Select Subject')] + [(sub.id, f"{sub.code} - {sub.name}") for sub in subs]
+    uq, tq, dq = Unit.query, Topic.query.join(Unit), QuestionDocument.query
+    if sids is not None:
+        ids = list(sids) or [-1]
+        uq = uq.filter(Unit.subject_id.in_(ids))
+        tq = tq.filter(Unit.subject_id.in_(ids))
+        dq = dq.filter(QuestionDocument.subject_id.in_(ids))
+    form.unit_id.choices = [(0, 'Select Unit')] + [(u.id, u.name) for u in uq.all()]
+    form.topic_id.choices = [(0, 'Select Topic (Optional)')] + [(t.id, t.name) for t in tq.all()]
+    form.document_id.choices = [(0, 'None')] + [(d.id, d.title) for d in dq.all()]
+    return form
+
+
+def _question_targets_ok(form):
+    """Unit, topic and document chosen must all be in the user's subjects."""
+    unit = db.session.get(Unit, form.unit_id.data) if form.unit_id.data else None
+    if not unit or not P.can_manage_subject(current_user, unit.subject_id):
+        return False
+    if form.topic_id.data:
+        topic = db.session.get(Topic, form.topic_id.data)
+        if not topic or topic.unit_id != unit.id:
+            return False
+    if form.document_id.data:
+        doc = db.session.get(QuestionDocument, form.document_id.data)
+        if not doc or doc.subject_id != unit.subject_id:
+            return False
+    return True
+
+
 @app.route('/manage/questions')
-@require_login
-@require_admin
+@roles_required(*STAFF)
 def manage_questions():
     page = request.args.get('page', 1, type=int)
     subject_id = request.args.get('subject_id', type=int)
@@ -1174,12 +1331,12 @@ def manage_questions():
     difficulty = request.args.get('difficulty')
     search = request.args.get('search', '').strip()
 
-    q = Question.query
+    q = P.questions_query(current_user)
     if subject_id:
-        q = (q.outerjoin(Unit, Question.unit_id == Unit.id)
-             .outerjoin(QuestionDocument, Question.document_id == QuestionDocument.id)
-             .filter(db.or_(Unit.subject_id == subject_id,
-                            QuestionDocument.subject_id == subject_id)))
+        q = q.filter(db.or_(Unit.subject_id == subject_id,
+                            QuestionDocument.subject_id == subject_id))
+    if request.args.get('visibility') in ('exam', 'practice'):
+        q = q.filter(Question.visibility == request.args['visibility'])
     if request.args.get('uncategorised'):
         q = q.filter(Question.unit_id.is_(None))
     if unit_id:
@@ -1193,9 +1350,13 @@ def manage_questions():
                              Question.figure_text.ilike(f"%{search}%")))
 
     questions = q.order_by(Question.created_at.desc()).paginate(page=page, per_page=20)
-    subjects = Subject.query.all()
-    units = Unit.query.filter_by(subject_id=subject_id).all() if subject_id else Unit.query.all()
-    topics = Topic.query.filter_by(unit_id=unit_id).all() if unit_id else Topic.query.all()
+    subjects = P.subjects_query(current_user).all()
+    allowed = [sub.id for sub in subjects]
+    if subject_id and subject_id not in allowed:
+        subject_id = None
+    units = Unit.query.filter(Unit.subject_id.in_([subject_id] if subject_id else allowed or [-1])).all()
+    topics = (Topic.query.filter_by(unit_id=unit_id).all() if unit_id else
+              Topic.query.filter(Topic.unit_id.in_([u.id for u in units] or [-1])).all())
 
     return render_template('manage_questions.html',
                            questions=questions, subjects=subjects,
@@ -1208,11 +1369,12 @@ def manage_questions():
 
 
 @app.route('/questions/add', methods=['GET', 'POST'])
-@require_login
-@require_admin
+@roles_required(*STAFF)
 def add_question():
-    form = ManualQuestionForm()
+    form = _scoped_question_form(ManualQuestionForm())
     if form.validate_on_submit():
+        if not _question_targets_ok(form):
+            abort(404)
         try:
             q = Question(
                 question_text=form.question_text.data,
@@ -1230,8 +1392,11 @@ def add_question():
                 question_number=form.question_number.data or None,
                 unit_confidence=1.0 if form.unit_id.data else 0.0,
                 topic_confidence=1.0 if form.topic_id.data else 0.0,
+                visibility=request.form.get('visibility') if request.form.get('visibility') in ('exam', 'practice') else 'exam',
             )
             db.session.add(q)
+            db.session.flush()
+            audit('question_added', q)
             db.session.commit()
             flash('Question added!', 'success')
             return redirect(url_for('manage_questions'))
@@ -1243,17 +1408,18 @@ def add_question():
 
 
 @app.route('/questions/<int:question_id>/edit', methods=['GET', 'POST'])
-@require_login
-@require_admin
+@roles_required(*STAFF)
 def edit_question(question_id):
-    question = Question.query.get_or_404(question_id)
-    form = ManualQuestionForm(obj=question)
+    question = P.get_or_404(Question, question_id, P.can_edit_question)
+    form = _scoped_question_form(ManualQuestionForm(obj=question))
     if request.method == 'GET':
         form.subject_id.data = (question.unit.subject_id if question.unit else
                                 question.document.subject_id if question.document else 0)
         form.topic_id.data = question.topic_id or 0
         form.document_id.data = question.document_id or 0
     if form.validate_on_submit():
+        if not _question_targets_ok(form):
+            abort(404)
         old_unit, old_topic = question.unit_id, question.topic_id
         try:
             question.question_text = form.question_text.data
@@ -1271,6 +1437,8 @@ def edit_question(question_id):
             if question.unit_id != old_unit or question.topic_id != old_topic:
                 question.unit_confidence = 1.0 if question.unit_id else 0.0
                 question.topic_confidence = 1.0 if question.topic_id else 0.0
+            if request.form.get('visibility') in ('exam', 'practice'):
+                question.visibility = request.form['visibility']
             db.session.commit()
             flash('Question updated!', 'success')
             return redirect(url_for('manage_questions'))
@@ -1282,14 +1450,14 @@ def edit_question(question_id):
 
 
 @app.route('/questions/<int:question_id>/delete', methods=['POST'])
-@require_login
-@require_admin
+@roles_required(*STAFF)
 def delete_question(question_id):
-    question = Question.query.get_or_404(question_id)
+    question = P.get_or_404(Question, question_id, P.can_edit_question)
     if not _csrf_ok():
         flash('Your session expired — please try again.', 'error')
         return redirect(url_for('manage_questions'))
     try:
+        audit('question_deleted', question)
         db.session.delete(question)
         db.session.commit()
         flash('Question deleted!', 'success')
@@ -1302,14 +1470,26 @@ def delete_question(question_id):
 # ---------------------------------------------------------------------------
 # API helpers for dynamic dropdowns
 # ---------------------------------------------------------------------------
+def _subject_in_scope(subject_id):
+    sids = P.subject_ids_for(current_user)
+    return sids is None or subject_id in sids
+
+
 @app.route('/api/units/<int:subject_id>')
+@require_login
 def api_get_units(subject_id):
-    units = Unit.query.filter_by(subject_id=subject_id).all()
+    if not _subject_in_scope(subject_id):
+        return jsonify([])
+    units = Unit.query.filter_by(subject_id=subject_id).order_by(Unit.order_index).all()
     return jsonify([{'id': u.id, 'name': u.name} for u in units])
 
 
 @app.route('/api/topics/<int:unit_id>')
+@require_login
 def api_get_topics(unit_id):
+    unit = db.session.get(Unit, unit_id)
+    if not unit or not _subject_in_scope(unit.subject_id):
+        return jsonify([])
     topics = Topic.query.filter_by(unit_id=unit_id).all()
     return jsonify([{'id': t.id, 'name': t.name} for t in topics])
 

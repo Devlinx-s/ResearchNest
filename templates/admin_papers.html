@@ -118,26 +118,18 @@
                                                 </li>
                                                 {% if paper.status == 'pending' %}
                                                     <li>
-                                                        <a class="dropdown-item text-success" href="{{ url_for('approve_paper', id=paper.id) }}">
-                                                            <i data-feather="check" class="me-1"></i>Approve
-                                                        </a>
+                                                        <form method="POST" action="{{ url_for('approve_paper', id=paper.id) }}" class="m-0"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><button type="submit" class="dropdown-item text-success"><i data-feather="check" class="me-1"></i>Approve</button></form>
                                                     </li>
                                                     <li>
-                                                        <a class="dropdown-item text-danger" href="{{ url_for('reject_paper', id=paper.id) }}">
-                                                            <i data-feather="x" class="me-1"></i>Reject
-                                                        </a>
+                                                        <form method="POST" action="{{ url_for('reject_paper', id=paper.id) }}" class="m-0"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><button type="submit" class="dropdown-item text-danger"><i data-feather="x" class="me-1"></i>Reject</button></form>
                                                     </li>
                                                 {% elif paper.status == 'rejected' %}
                                                     <li>
-                                                        <a class="dropdown-item text-success" href="{{ url_for('approve_paper', id=paper.id) }}">
-                                                            <i data-feather="check" class="me-1"></i>Approve
-                                                        </a>
+                                                        <form method="POST" action="{{ url_for('approve_paper', id=paper.id) }}" class="m-0"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><button type="submit" class="dropdown-item text-success"><i data-feather="check" class="me-1"></i>Approve</button></form>
                                                     </li>
                                                 {% elif paper.status == 'approved' %}
                                                     <li>
-                                                        <a class="dropdown-item text-warning" href="{{ url_for('reject_paper', id=paper.id) }}">
-                                                            <i data-feather="x" class="me-1"></i>Reject
-                                                        </a>
+                                                        <form method="POST" action="{{ url_for('reject_paper', id=paper.id) }}" class="m-0"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><button type="submit" class="dropdown-item text-warning"><i data-feather="x" class="me-1"></i>Reject</button></form>
                                                     </li>
                                                 {% endif %}
                                                 <li><hr class="dropdown-divider"></li>

@@ -1,0 +1,34 @@
+{% extends "base.html" %}
+{% block title %}Classes – {{ school_name }}{% endblock %}
+{% block content %}
+<div class="container py-4">
+    <h1 class="h3 mb-1">{{ 'All classes' if current_user.is_admin else 'My classes' }}</h1>
+    <p class="text-muted">Approve new students and see each class's papers.</p>
+    {% if not classes %}
+        <div class="alert alert-secondary">
+            {% if current_user.is_admin %}No classes yet. <a href="{{ url_for('admin_school') }}">Create classes</a>.
+            {% else %}You are not assigned to any class yet. The school administrator assigns teachers to classes and subjects.{% endif %}
+        </div>
+    {% endif %}
+    <div class="row g-3">
+        {% for c in classes %}
+        {% set n_pending = c.enrollments|selectattr('student.status', 'equalto', 'pending')|list|length %}
+        {% set n_active = c.enrollments|selectattr('student.status', 'equalto', 'active')|list|length %}
+        <div class="col-md-6 col-lg-4">
+            <a href="{{ url_for('class_detail', class_id=c.id) }}" class="card h-100 text-decoration-none stat-card">
+                <div class="card-body">
+                    <div class="d-flex justify-content-between align-items-start">
+                        <h5 class="mb-1">{{ c.name }}</h5>
+                        {% if n_pending %}<span class="badge bg-info">{{ n_pending }} pending</span>{% endif %}
+                    </div>
+                    <div class="small text-muted mb-2">{{ c.level or '' }} · {{ c.academic_year.name }} · {{ n_active }} student{{ 's' if n_active != 1 }}</div>
+                    {% for ta in teaching.get(c.id, []) %}
+                        <span class="badge bg-secondary me-1" title="{{ ta.subject.name }}{% if current_user.is_admin %} – {{ ta.teacher.full_name }}{% endif %}">{{ ta.subject.code }}</span>
+                    {% endfor %}
+                </div>
+            </a>
+        </div>
+        {% endfor %}
+    </div>
+</div>
+{% endblock %}

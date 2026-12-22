@@ -3,19 +3,42 @@
 {% block content %}
 <div class="container">
     {% if current_user.is_authenticated %}
-        <!-- Dashboard for logged-in users -->
-        <div class="row mb-4">
-            <div class="col-12">
-                <h1 class="display-6 mb-3">Welcome back, {{ current_user.first_name or current_user.email.split('@')[0] }}! <span class="text-muted">👋</span></h1>
-                <p class="text-muted">Here's what's happening with your research today</p>
+        <div class="d-flex flex-wrap justify-content-between align-items-end mb-4 gap-2">
+            <div>
+                <h1 class="h3 mb-1">Welcome, {{ current_user.first_name }}</h1>
+                <p class="text-muted mb-0">{{ 'Administrator' if current_user.is_admin else 'Teacher' }} · {{ school_name }}</p>
+            </div>
+            <div class="d-flex flex-wrap gap-2">
+                <a href="{{ url_for('generate_question_paper') }}" class="btn btn-primary btn-sm">
+                    <i data-feather="file-plus" class="feather-sm me-1"></i>Generate paper</a>
+                <a href="{{ url_for('upload_question_document') }}" class="btn btn-outline-success btn-sm">
+                    <i data-feather="upload-cloud" class="feather-sm me-1"></i>Upload past paper</a>
+                {% if current_user.is_admin %}
+                <a href="{{ url_for('admin_school') }}" class="btn btn-outline-secondary btn-sm">
+                    <i data-feather="settings" class="feather-sm me-1"></i>School setup</a>
+                {% endif %}
             </div>
         </div>
 
-        <!-- Statistics -->
+        {% if not has_assignments %}
+        <div class="alert alert-warning">
+            <i data-feather="info" class="feather-sm me-1"></i>
+            You are not assigned to any class or subject yet, so the question bank is empty for you.
+            Ask the school administrator to assign you.
+        </div>
+        {% endif %}
+
+        {% if pending_students %}
+        <a href="{{ url_for('my_classes') }}" class="alert alert-info d-flex align-items-center text-decoration-none">
+            <i data-feather="user-check" class="feather-sm me-2"></i>
+            {{ pending_students }} student{{ 's' if pending_students != 1 }} waiting for approval — review now
+        </a>
+        {% endif %}
+
         <div class="row g-3 mb-4">
             {% set stats = [
-                ('file-text', 'Research papers', total_papers, url_for('search'), 'primary'),
-                ('download', 'Downloads', total_downloads, url_for('search', sort='popular'), 'success'),
+                ('users', 'My classes', my_classes|length, url_for('my_classes'), 'primary'),
+                ('folder', 'Past paper documents', n_docs, url_for('question_documents'), 'success'),
                 ('layers', 'Questions in bank', q_total, url_for('manage_questions'), 'info'),
                 ('printer', 'Papers generated', n_generated, url_for('my_generated_papers'), 'warning'),
             ] %}
@@ -34,29 +57,11 @@
             {% endfor %}
         </div>
 
-        <!-- Quick Actions -->
-        <div class="card mb-4">
-            <div class="card-body d-flex flex-wrap align-items-center gap-2">
-                <span class="fw-semibold me-2">Quick actions</span>
-                <a href="{{ url_for('generate_question_paper') }}" class="btn btn-primary btn-sm">
-                    <i data-feather="file-plus" class="feather-sm me-1"></i>Generate paper</a>
-                <a href="{{ url_for('upload_question_document') }}" class="btn btn-outline-success btn-sm">
-                    <i data-feather="upload-cloud" class="feather-sm me-1"></i>Extract questions</a>
-                <a href="{{ url_for('question_documents') }}" class="btn btn-outline-secondary btn-sm">
-                    <i data-feather="folder" class="feather-sm me-1"></i>Question documents</a>
-                <a href="{{ url_for('upload_paper') }}" class="btn btn-outline-secondary btn-sm">
-                    <i data-feather="upload" class="feather-sm me-1"></i>Upload research paper</a>
-                <a href="{{ url_for('search') }}" class="btn btn-outline-secondary btn-sm">
-                    <i data-feather="search" class="feather-sm me-1"></i>Search papers</a>
-            </div>
-        </div>
-
-        <!-- Question bank -->
         <div class="row g-3 mb-4">
             <div class="col-lg-7">
                 <div class="card h-100">
                     <div class="card-header d-flex justify-content-between align-items-center">
-                        <h5 class="mb-0"><i data-feather="layers" class="feather-sm me-2 text-info"></i>Question bank by subject</h5>
+                        <h5 class="mb-0"><i data-feather="layers" class="feather-sm me-2 text-info"></i>{{ 'Question bank by subject' if current_user.is_admin else 'My subjects' }}</h5>
                         <small class="text-muted">{{ n_docs }} document{{ 's' if n_docs != 1 }}</small>
                     </div>
                     <div class="card-body p-0">
@@ -74,7 +79,7 @@
                             {% for row in subject_stats %}
                             <tr>
                                 <td class="ps-3"><span class="badge bg-secondary me-2">{{ row.subject.code }}</span>{{ row.subject.name }}</td>
-                                <td class="text-end">{% if row.units %}{{ row.units }}{% else %}<span class="text-warning" title="No units yet — questions can't be categorised">0</span>{% endif %}</td>
+                                <td class="text-end">{% if row.units %}{{ row.units }}{% else %}<a href="{{ url_for('manage_units', subject_id=row.subject.id) }}" class="text-warning" title="No units yet — questions can't be categorised">0</a>{% endif %}</td>
                                 <td>
                                     <div class="d-flex align-items-center gap-2 pe-3">
                                         <div class="progress flex-grow-1" style="height:6px">
@@ -85,7 +90,7 @@
                                 </td>
                             </tr>
                             {% else %}
-                            <tr><td colspan="3" class="text-muted ps-3">No subjects yet.</td></tr>
+                            <tr><td colspan="3" class="text-muted ps-3">No subjects{{ ' assigned to you' if not current_user.is_admin }} yet.</td></tr>
                             {% endfor %}
                             </tbody>
                         </table>
@@ -96,15 +101,17 @@
             <div class="col-lg-5">
                 <div class="card h-100">
                     <div class="card-header d-flex justify-content-between align-items-center">
-                        <h5 class="mb-0"><i data-feather="printer" class="feather-sm me-2 text-warning"></i>Recent generated papers</h5>
+                        <h5 class="mb-0"><i data-feather="printer" class="feather-sm me-2 text-warning"></i>Recent papers</h5>
                         <a href="{{ url_for('my_generated_papers') }}" class="btn btn-sm btn-link text-decoration-none">View all</a>
                     </div>
                     <div class="list-group list-group-flush">
                         {% for gp in recent_generated %}
                         <a href="{{ url_for('download_generated_paper', id=gp.id) }}" class="list-group-item list-group-item-action d-flex justify-content-between align-items-center">
                             <div class="text-truncate me-2">
-                                <div class="text-truncate">{{ gp.title }}</div>
-                                <small class="text-muted">{{ gp.subject.code if gp.subject else '' }} · {{ gp.total_marks }} marks · {{ gp.generated_at.strftime('%d %b %Y') if gp.generated_at }}</small>
+                                <div class="text-truncate">{{ gp.title }}
+                                    {% if gp.kind == 'practice' %}<span class="badge bg-secondary ms-1">practice</span>{% endif %}</div>
+                                <small class="text-muted">{{ gp.subject.code if gp.subject else '' }} · {{ gp.total_marks }} marks · {{ gp.generated_at.strftime('%d %b %Y') if gp.generated_at }}
+                                {% if current_user.is_admin and gp.generator %} · {{ gp.generator.full_name }}{% endif %}</small>
                             </div>
                             <i data-feather="download" class="feather-sm text-muted flex-shrink-0"></i>
                         </a>
@@ -117,216 +124,54 @@
             </div>
         </div>
 
-        <!-- Recent Papers and Popular Papers -->
-        <div class="row">
-            <div class="col-lg-6 mb-4">
-                <div class="card h-100 shadow-sm">
-                    <div class="card-header">
-                        <div class="d-flex justify-content-between align-items-center">
-                            <h5 class="card-title mb-0">
-                                <i data-feather="clock" class="me-2 text-primary"></i>Recent Papers
-                            </h5>
-                            <a href="{{ url_for('search', sort='newest') }}" class="btn btn-sm btn-link text-decoration-none">View All</a>
-                        </div>
-                    </div>
-                    <div class="card-body">
-                        {% if recent_papers %}
-                            {% for paper in recent_papers %}
-                                <div class="border-bottom pb-2 mb-2">
-                                    <h6 class="mb-1">
-                                        <a href="{{ url_for('paper_detail', id=paper.id) }}" class="text-decoration-none">
-                                            {{ paper.title[:80] + '...' if paper.title|length > 80 else paper.title }}
-                                        </a>
-                                    </h6>
-                                    <small class="text-muted">
-                                        by {{ paper.authors[:50] + '...' if paper.authors|length > 50 else paper.authors }}
-                                        <br>
-                                        {{ paper.dept.name }} • {{ paper.publication_year }}
-                                    </small>
-                                </div>
-                            {% endfor %}
-                        {% else %}
-                            <p class="text-muted">No papers uploaded yet.</p>
-                        {% endif %}
-                    </div>
-                </div>
-            </div>
-
-            <div class="col-lg-6 mb-4">
-                <div class="card h-100 shadow-sm">
-                    <div class="card-header">
-                        <div class="d-flex justify-content-between align-items-center">
-                            <h5 class="card-title mb-0">
-                                <i data-feather="trending-up" class="me-2 text-primary"></i>Trending Now
-                            </h5>
-                            <a href="{{ url_for('search', sort='popular') }}" class="btn btn-sm btn-link text-decoration-none">View All</a>
-                        </div>
-                    </div>
-                    <div class="card-body">
-                        {% if popular_papers %}
-                            {% for paper in popular_papers %}
-                                <div class="border-bottom pb-2 mb-2">
-                                    <h6 class="mb-1">
-                                        <a href="{{ url_for('paper_detail', id=paper.id) }}" class="text-decoration-none">
-                                            {{ paper.title[:80] + '...' if paper.title|length > 80 else paper.title }}
-                                        </a>
-                                    </h6>
-                                    <small class="text-muted">
-                                        by {{ paper.authors[:50] + '...' if paper.authors|length > 50 else paper.authors }}
-                                        <br>
-                                        {{ paper.download_count }} downloads • {{ paper.dept.name }}
-                                    </small>
-                                </div>
-                            {% endfor %}
-                        {% else %}
-                            <p class="text-muted">No downloads yet.</p>
-                        {% endif %}
-                    </div>
-                </div>
+        {% if my_classes %}
+        <div class="card mb-4">
+            <div class="card-header"><h5 class="mb-0"><i data-feather="users" class="feather-sm me-2 text-primary"></i>Classes</h5></div>
+            <div class="card-body d-flex flex-wrap gap-2">
+                {% for c in my_classes %}
+                <a href="{{ url_for('class_detail', class_id=c.id) }}" class="btn btn-outline-primary btn-sm">{{ c.name }}</a>
+                {% endfor %}
             </div>
         </div>
+        {% endif %}
 
     {% else %}
-        <!-- Hero Section -->
         <div class="row min-vh-75 align-items-center py-5 gx-5">
-            <!-- Left Column: Hero Content -->
             <div class="col-lg-7 mb-5">
-                <span class="badge bg-primary bg-opacity-10 text-primary mb-3 px-3 py-2">🚀 New: AI-Powered Research Tools</span>
-                <h1 class="display-4 fw-bold mb-4">Discover & Share Research <span class="text-primary">Effortlessly</span></h1>
-                <p class="lead mb-4">
-                    ResearchNest is the premier platform for academic research. 
-                    Upload your papers, extract questions, and collaborate with researchers worldwide.
-                    Join our community of scholars today.
-                </p>
-                
+                <h1 class="display-5 fw-bold mb-3">{{ school_name }}</h1>
+                <p class="lead mb-4">Exams, revision papers and past papers for our students and teachers.</p>
                 <div class="d-flex flex-wrap gap-3 mb-4">
-                    <a href="{{ url_for('signup') }}" class="btn btn-primary btn-lg px-4">
-                        <i data-feather="user-plus" class="me-2"></i>Get Started - It's Free
+                    <a href="{{ url_for('login') }}" class="btn btn-primary btn-lg px-4">
+                        <i data-feather="log-in" class="me-2"></i>Sign in
                     </a>
-                    <a href="{{ url_for('login') }}" class="btn btn-outline-primary btn-lg px-4">
-                        <i data-feather="log-in" class="me-2"></i>Sign In
+                    <a href="{{ url_for('signup') }}" class="btn btn-outline-primary btn-lg px-4">
+                        <i data-feather="user-plus" class="me-2"></i>Student sign-up
                     </a>
                 </div>
-
-                <div class="d-flex align-items-center text-muted">
-                    <div class="d-flex me-3">
-                        <img src="https://ui-avatars.com/api/?name=John+Doe&background=0d6efd&color=fff&size=32" class="rounded-circle border border-2 border-white" style="margin-left: -8px;" width="32" height="32">
-                        <img src="https://ui-avatars.com/api/?name=Jane+Smith&background=0d6efd&color=fff&size=32" class="rounded-circle border border-2 border-white" style="margin-left: -8px;" width="32" height="32">
-                        <img src="https://ui-avatars.com/api/?name=Alex+Johnson&background=0d6efd&color=fff&size=32" class="rounded-circle border border-2 border-white" style="margin-left: -8px;" width="32" height="32">
-                    </div>
-                    <div>
-                        <span class="fw-medium">Trusted by 1,000+ researchers</span>
-                        <div class="text-warning">
-                            <i data-feather="star" class="feather-sm fill"></i>
-                            <i data-feather="star" class="feather-sm fill"></i>
-                            <i data-feather="star" class="feather-sm fill"></i>
-                            <i data-feather="star" class="feather-sm fill"></i>
-                            <i data-feather="star" class="feather-sm fill"></i>
-                            <span class="text-muted ms-1">4.9/5</span>
-                        </div>
-                    </div>
-                </div>
+                <p class="text-muted small">Students: you need the join code your class teacher gave you.
+                    Your teacher approves your account before you can sign in.<br>
+                    Teachers: your account is created by the school administrator.</p>
             </div>
-            
-            <!-- Right Column: Key Features -->
             <div class="col-lg-5">
-                <div class="sticky-top" style="top: 2rem;">
-                    <div class="ps-lg-4">
-                        <h2 class="h4 fw-bold mb-4">Key Features</h2>
-                        <div class="d-flex flex-column gap-3">
-                            <div class="d-flex align-items-start">
-                                <div class="bg-primary bg-opacity-10 text-primary rounded-circle d-flex align-items-center justify-content-center mt-1 me-3" style="width: 36px; height: 36px; flex-shrink: 0;">
-                                    <i data-feather="search" class="feather-sm"></i>
-                                </div>
-                                <div>
-                                    <h3 class="h6 mb-1">Smart Search</h3>
-                                    <p class="small text-muted mb-0">AI-powered search for papers and questions</p>
-                                </div>
-                            </div>
-                            
-                            <div class="d-flex align-items-start">
-                                <div class="bg-success bg-opacity-10 text-success rounded-circle d-flex align-items-center justify-content-center mt-1 me-3" style="width: 36px; height: 36px; flex-shrink: 0;">
-                                    <i data-feather="book-open" class="feather-sm"></i>
-                                </div>
-                                <div>
-                                    <h3 class="h6 mb-1">Question Bank</h3>
-                                    <p class="small text-muted mb-0">Access thousands of research questions</p>
-                                </div>
-                            </div>
-                            
-                            <div class="d-flex align-items-start">
-                                <div class="bg-warning bg-opacity-10 text-warning rounded-circle d-flex align-items-center justify-content-center mt-1 me-3" style="width: 36px; height: 36px; flex-shrink: 0;">
-                                    <i data-feather="bar-chart-2" class="feather-sm"></i>
-                                </div>
-                                <div>
-                                    <h3 class="h6 mb-1">Progress Tracking</h3>
-                                    <p class="small text-muted mb-0">Monitor your research journey</p>
-                                </div>
-                            </div>
-                            
-                            <div class="d-flex align-items-start">
-                                <div class="bg-info bg-opacity-10 text-info rounded-circle d-flex align-items-center justify-content-center mt-1 me-3" style="width: 36px; height: 36px; flex-shrink: 0;">
-                                    <i data-feather="users" class="feather-sm"></i>
-                                </div>
-                                <div>
-                                    <h3 class="h6 mb-1">Collaboration</h3>
-                                    <p class="small text-muted mb-0">Share with your research team</p>
-                                </div>
-                            </div>
+                <div class="d-flex flex-column gap-3">
+                    {% for icon, title, text in [
+                        ('clipboard', 'Assigned papers', 'Papers your teachers release to your class.'),
+                        ('edit-3', 'Practice', 'Build your own practice papers from questions your teachers have shared.'),
+                        ('archive', 'Past papers', 'Past papers for the subjects you take.'),
+                    ] %}
+                    <div class="d-flex align-items-start">
+                        <div class="bg-primary bg-opacity-10 text-primary rounded-circle d-flex align-items-center justify-content-center mt-1 me-3" style="width: 36px; height: 36px; flex-shrink: 0;">
+                            <i data-feather="{{ icon }}" class="feather-sm"></i>
+                        </div>
+                        <div>
+                            <h3 class="h6 mb-1">{{ title }}</h3>
+                            <p class="small text-muted mb-0">{{ text }}</p>
                         </div>
                     </div>
-                </div>
-            </div>
-            <!-- Moved CTA Section -->
-            <div class="row justify-content-center mt-5">
-                <div class="col-12 text-center">
-                    <h3 class="h4 mb-3">Transform Your Research Workflow</h3>
-                    <a href="{{ url_for('signup') }}" class="btn btn-primary btn-lg px-5 py-3 fw-bold">
-                        <i data-feather="arrow-right" class="me-2"></i> Get Started Now
-                    </a>
-                    <p class="small text-muted mt-3 mb-0">No credit card required • Get started in seconds</p>
-                </div>
-            </div>
-            
-            <div class="col-lg-5 mt-5">
-               
-                
-
-                    
-                        <!-- Books stack -->
-                        <rect x="80" y="200" width="240" height="20" rx="2" fill="var(--bs-primary)" opacity="0.8"/>
-                        <rect x="90" y="180" width="220" height="20" rx="2" fill="var(--bs-success)" opacity="0.8"/>
-                        <rect x="100" y="160" width="200" height="20" rx="2" fill="var(--bs-warning)" opacity="0.8"/>
-                        
-                        <!-- Computer/Document -->
-                        <rect x="150" y="100" width="100" height="60" rx="4" fill="var(--bs-dark)" stroke="var(--bs-light)" stroke-width="2"/>
-                        <rect x="160" y="110" width="80" height="40" rx="2" fill="var(--bs-light)"/>
-                        
-                        <!-- Lines representing text -->
-                        <line x1="170" y1="120" x2="230" y2="120" stroke="var(--bs-dark)" stroke-width="2"/>
-                        <line x1="170" y1="130" x2="220" y2="130" stroke="var(--bs-dark)" stroke-width="1"/>
-                        <line x1="170" y1="140" x2="235" y2="140" stroke="var(--bs-dark)" stroke-width="1"/>
-                        
-                        <!-- Upload arrow -->
-                        <path d="M200 80 L190 90 L195 90 L195 100 L205 100 L205 90 L210 90 Z" fill="var(--bs-primary)"/>
-                        
-                        <!-- Floating documents -->
-                        <rect x="50" y="50" width="30" height="40" rx="2" fill="var(--bs-info)" opacity="0.6"/>
-                        <rect x="320" y="70" width="30" height="40" rx="2" fill="var(--bs-warning)" opacity="0.6"/>
-                        <rect x="300" y="120" width="30" height="40" rx="2" fill="var(--bs-success)" opacity="0.6"/>
-                    </svg>
+                    {% endfor %}
                 </div>
             </div>
         </div>
     {% endif %}
 </div>
-{% endblock %}
-
-{% block scripts %}
-<script>
-    // Initialize feather icons after any dynamic content loads
-    document.addEventListener('DOMContentLoaded', function() {
-        feather.replace();
-    });
-</script>
 {% endblock %}

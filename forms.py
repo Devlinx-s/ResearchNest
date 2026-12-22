@@ -2,7 +2,7 @@ from datetime import datetime
 from flask_wtf import FlaskForm
 from flask_wtf.file import FileField, FileRequired, FileAllowed
 from wtforms import HiddenField, StringField, TextAreaField, SelectField, IntegerField, SubmitField, PasswordField, SelectMultipleField, BooleanField
-from wtforms.validators import DataRequired, Length, Email, NumberRange, EqualTo
+from wtforms.validators import DataRequired, Length, Email, NumberRange, EqualTo, Optional
 from models import Department, Subject, Unit, Topic, QuestionDocument
 
 
@@ -12,17 +12,52 @@ class LoginForm(FlaskForm):
     submit = SubmitField('Sign In')
 
 
+def _password_rules(form, field):
+    """At least 8 characters, with a letter and a digit."""
+    from wtforms.validators import ValidationError
+    pw = field.data or ''
+    if len(pw) < 8 or not any(c.isalpha() for c in pw) or not any(c.isdigit() for c in pw):
+        raise ValidationError('Use at least 8 characters, including a letter and a number.')
+
+
 class SignupForm(FlaskForm):
+    """Student self-signup with a class join code. The account stays pending
+    until a teacher of that class (or an admin) approves it."""
+    join_code = StringField('Class join code', validators=[DataRequired(), Length(max=16)],
+                            render_kw={'placeholder': 'Given to you by your teacher', 'autocomplete': 'off'})
+    first_name = StringField('First name', validators=[DataRequired(), Length(max=50)])
+    last_name = StringField('Last name', validators=[DataRequired(), Length(max=50)])
+    admission_no = StringField('Admission number', validators=[DataRequired(), Length(max=40)])
     email = StringField('Email', validators=[DataRequired(), Email(), Length(max=120)])
-    password = PasswordField('Password', validators=[DataRequired(), Length(min=6)])
-    password_confirm = PasswordField('Confirm Password', validators=[
+    password = PasswordField('Password', validators=[DataRequired(), _password_rules])
+    password_confirm = PasswordField('Confirm password', validators=[
         DataRequired(), EqualTo('password', message='Passwords must match')
     ])
-    first_name = StringField('First Name', validators=[DataRequired(), Length(max=50)])
-    last_name = StringField('Last Name', validators=[Length(max=50)])
-    department = StringField('Department', validators=[Length(max=100)])
-    year = IntegerField('Year', validators=[NumberRange(min=1, max=6)])
-    submit = SubmitField('Sign Up')
+    submit = SubmitField('Request account')
+
+
+class AdminUserForm(FlaskForm):
+    """Admin creates a teacher, admin or student account with a temporary password."""
+    role = SelectField('Role', choices=[('teacher', 'Teacher'), ('admin', 'Admin'), ('student', 'Student')])
+    first_name = StringField('First name', validators=[DataRequired(), Length(max=50)])
+    last_name = StringField('Last name', validators=[Length(max=50)])
+    email = StringField('Email', validators=[DataRequired(), Email(), Length(max=120)])
+    admission_no = StringField('Admission number (students)', validators=[Length(max=40)])
+    class_id = SelectField('Class (students)', coerce=int, choices=[(0, '—')])
+    password = PasswordField('Temporary password', validators=[DataRequired(), _password_rules])
+    submit = SubmitField('Create account')
+
+
+class SetupForm(FlaskForm):
+    """First-run: create the first admin."""
+    school_name = StringField('School name', validators=[DataRequired(), Length(max=120)])
+    first_name = StringField('First name', validators=[DataRequired(), Length(max=50)])
+    last_name = StringField('Last name', validators=[Length(max=50)])
+    email = StringField('Email', validators=[DataRequired(), Email(), Length(max=120)])
+    password = PasswordField('Password', validators=[DataRequired(), _password_rules])
+    password_confirm = PasswordField('Confirm password', validators=[
+        DataRequired(), EqualTo('password', message='Passwords must match')])
+    submit = SubmitField('Create admin account')
 
 
 class UploadPaperForm(FlaskForm):
@@ -71,13 +106,13 @@ class UserProfileForm(FlaskForm):
     first_name = StringField('First Name', validators=[DataRequired(), Length(max=50)])
     last_name = StringField('Last Name', validators=[Length(max=50)])
     department = StringField('Department', validators=[Length(max=100)])
-    year = IntegerField('Year', validators=[NumberRange(min=1, max=6)])
+    year = IntegerField('Year', validators=[Optional(), NumberRange(min=1, max=6)])
     submit = SubmitField('Update Profile')
 
 
 class ChangePasswordForm(FlaskForm):
     current_password = PasswordField('Current Password', validators=[DataRequired()])
-    new_password = PasswordField('New Password', validators=[DataRequired(), Length(min=6)])
+    new_password = PasswordField('New Password', validators=[DataRequired(), _password_rules])
     confirm_password = PasswordField('Confirm New Password', validators=[
         DataRequired(), EqualTo('new_password', message='Passwords must match')
     ])
